@@ -33,7 +33,7 @@ In these two background pictures the effect was composed by hand, because the mo
 ## Requirements
 
 - Linux with PipeWire or PulseAudio, and an Elgato camera with Motion-JPEG. Developed with a Facecam 4K; other models are untested.
-- [Blood](https://github.com/anomalyco/blood) 0.0.26 and Clang.
+- To build from source, [Blood](https://github.com/anomalyco/blood) 0.0.26 and Clang.
 - `ffmpeg`, Python 3, `g++`, `make`, Qt 6 (declarative, multimedia) and libjpeg-turbo.
 
 On Arch Linux:
@@ -43,6 +43,16 @@ sudo pacman -S clang ffmpeg python gcc make qt6-declarative qt6-multimedia qt6-m
 ```
 
 ## Install
+
+On Arch Linux and derivatives, with an x86-64 processor with AVX2 and Qt 6.12 or later:
+
+```sh
+curl -fsSL https://install.craozy.dev/kitty-studio | bash
+```
+
+It downloads the latest release, checks its SHA-256, installs the missing packages and adds kitty-studio to the application launcher. It asks before adding background effects and Voice Sync. The program, your recordings and your scripts live in `~/.local/share/kitty-studio/app`. Run it again to update: recordings and scripts are kept.
+
+### From source
 
 Run these from the project folder:
 
