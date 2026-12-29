@@ -104,7 +104,11 @@ blood test
 blood lint
 ```
 
-## Credits and licences
+## License
+
+Copyright (C) 2026 Adrian Rao. Licensed under the [GNU General Public License v3.0](LICENSE).
+
+## Credits
 
 - The icon is based on the [kitty](https://github.com/kovidgoyal/kitty) terminal logo (GPL-3.0).
 - Background separation uses [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) (GPL-3.0) on [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT).
