@@ -51,7 +51,8 @@ pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Random, std.s
     }
     let synced: Vec<str> = if has_library { kitty_studio.library.sync_from_disk(mut s, library_dir) } else { Vec.new() }
     let settings_path: str = "kitty-studio-settings.json"
-    if !std.sys.Fs.exists(settings_path)? && has_library {
+    if !std.sys.Fs.exists(settings_path)? {
+        // Where the window saves them, even before there are any scripts.
         settings_path = std.path.join(library_dir, "settings.json")
     }
     let settings = kitty_studio.model.Settings.new()
