@@ -1,0 +1,640 @@
+namespace kitty_studio.plugin
+
+// JSON-RPC API that Elgato Studio offers its Stream Deck plugin, recovered
+// from the 2.1.0 (2482) macOS binary: method, parameter, field and property
+// names, error codes, notifications, port range and accepted origin.
+//
+// Not visible in the binary, so assumed: the `type` key inside `valueInfo`,
+// the integer order of the enumerated properties, and the shape of
+// setSubscription replies (they echo the request).
+
+pub const FIRST_PORT: u64 = 1864
+pub const LAST_PORT: u64 = 1874
+pub const INTERFACE_REVISION: u64 = 2
+
+// What one connection asked to be told about.
+@derive(Eq, Show)
+pub struct Subscriptions {
+    pub events: Vec<str> = Vec.new(),
+    // "deviceId\npropertyId"
+    pub properties: Vec<str> = Vec.new(),
+}
+
+@derive(Eq, Show)
+pub struct Failure {
+    pub code: i64,
+    pub message: str,
+}
+
+const EVENTS: [str; 7] = ["recordingInformationChanged", "lastRecordingItemInformationChanged", "signalInformationChanged", "previewInformationChanged", "devicesChanged", "supportedPropertiesChanged", "supportedActionsChanged"]
+
+fn q(s: str) -> str {
+    std.json.encode(s)
+}
+
+fn b(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+fn invalid(message: str) -> Failure {
+    Failure { code: -32602, message: message.clone() }
+}
+
+fn not_allowed() -> Failure {
+    Failure { code: -32001, message: "The request is not allowed for the current state of the app." }
+}
+
+fn text_param(params: std.json.Value, key: str) -> str fails { Failure } {
+    match params.get_view(key) {
+        .Some(v) => v.as_str() ?? fail invalid("Missing '${key}'."),
+        .None => fail invalid("Missing '${key}'."),
+    }
+}
+
+fn is_camera(d: kitty_studio.model.Device) -> bool {
+    d.kind == .Camera
+}
+
+fn is_prompter(d: kitty_studio.model.Device) -> bool {
+    d.kind == .Prompter || d.kind == .VirtualPrompter
+}
+
+fn device(s: kitty_studio.model.Studio, params: std.json.Value) -> kitty_studio.model.Device fails { Failure } {
+    let id = text_param(params, "deviceId")?
+    for d in s.devices {
+        if d.id == id && (is_camera(d) || is_prompter(d)) {
+            return d.clone()
+        }
+    }
+    fail invalid("Device '${id}' was not found. Call getDevices and use a currently available deviceId.")
+}
+
+fn devices_json(s: kitty_studio.model.Studio) -> str {
+    let out: Vec<str> = Vec.new()
+    for d in s.devices {
+        let class_and_type: (str, str) = if is_camera(d) {
+            ("camera", if d.model.contains("Facecam") { "FACECAM" } else { "CAMERA" })
+        } else if is_prompter(d) {
+            ("prompter", if d.model.contains("XL") { "PROMPTER_XL" } else { "PROMPTER" })
+        } else {
+            continue
+        }
+        out.push("{\"deviceId\":${q(d.id)},\"deviceClass\":\"${class_and_type.0}\",\"deviceType\":\"${class_and_type.1}\",\"name\":${q(d.name)},\"status\":\"ready\"}")
+    }
+    "{\"devices\":[${std.text.join(out, ",")}]}"
+}
+
+@derive(Eq, Show)
+struct Property {
+    id: str,
+    name: str,
+    data_type: str,
+    value: str,
+    read_only: bool,
+    can_reset: bool = false,
+    category: str = "",
+    info: str = "",
+}
+
+fn enum_info(names: Vec<str>) -> str {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    for n in names {
+        out.push("{\"value\":${i},\"displayName\":${q(n)}}")
+        i += 1
+    }
+    "{\"type\":\"enum\",\"values\":[${std.text.join(out, ",")}]}"
+}
+
+fn voice_status_index(v: kitty_studio.model.VoiceStatus) -> u64 {
+    match v {
+        .PermissionRequired => 0,
+        .SetupRequired => 1,
+        .Ready => 2,
+        .Error => 3,
+        .NotLoaded => 4,
+        .Loading => 5,
+    }
+}
+
+fn preset_index(s: kitty_studio.model.Studio) -> str {
+    let i: u64 = 0
+    for p in s.framing_presets {
+        if p.zoom == s.camera.zoom && p.pan == s.camera.pan && p.tilt == s.camera.tilt {
+            return "${i}"
+        }
+        i += 1
+    }
+    "null"
+}
+
+fn properties(s: kitty_studio.model.Studio, d: kitty_studio.model.Device) -> Vec<Property> {
+    let out: Vec<Property> = Vec.new()
+    if is_camera(d) {
+        let percent = "{\"type\":\"range\",\"min\":0,\"max\":100,\"stepSize\":1,\"unit\":\"%\"}"
+        out.push(Property { id: "isRecording", name: "Recording", data_type: "bool", value: b(s.is_recording), read_only: false })
+        out.push(Property { id: "isRecordingAllowed", name: "Recording allowed", data_type: "bool", value: b(s.free_mb >= 300), read_only: true })
+        out.push(Property { id: "recordDurationSec", name: "Recording duration", data_type: "double", value: "${s.active.seconds}", read_only: true })
+        out.push(Property { id: "recordingSizeBytes", name: "Recording size", data_type: "int", value: "${s.active.bytes}", read_only: true })
+        out.push(Property { id: "usedDiskPercentage", name: "Used disk", data_type: "int", value: "${s.used_disk_pct}", read_only: true })
+        out.push(Property { id: "previewVolumePercentage", name: "Preview volume", data_type: "int", value: "${s.preview_volume}", read_only: false, info: percent })
+        out.push(Property { id: "previewIsMuted", name: "Preview muted", data_type: "bool", value: b(s.preview_muted), read_only: false })
+        out.push(Property { id: "previewIsFullscreen", name: "Preview fullscreen", data_type: "bool", value: b(s.preview_fullscreen), read_only: false })
+        out.push(Property { id: "hudMode", name: "HUD mode", data_type: "int", value: if s.hud_visible { "1" } else { "0" }, read_only: false, info: enum_info(["Off", "Default"].to_vec()) })
+        let presets: Vec<str> = Vec.new()
+        for p in s.framing_presets {
+            presets.push(p.name.clone())
+        }
+        out.push(Property { id: "framePreset", name: "Frame preset", data_type: "int", value: preset_index(s), read_only: false, can_reset: true, category: "framing", info: enum_info(presets) })
+        out.push(Property { id: "autoExposureLock", name: "Auto exposure lock", data_type: "bool", value: b(s.camera.exposure_locked), read_only: false, can_reset: true, category: "exposure" })
+        out.push(Property { id: "autoWhiteBalanceLock", name: "Auto white balance lock", data_type: "bool", value: b(!s.camera.auto_white_balance), read_only: false, can_reset: true, category: "color" })
+        if s.camera_has_focus {
+            out.push(Property { id: "autoFocusLock", name: "Auto focus lock", data_type: "bool", value: b(s.camera.focus_locked), read_only: false, can_reset: true, category: "focus" })
+        }
+    } else {
+        let mode = kitty_studio.rpc.prompter_mode_index(s.prompter_mode)
+        out.push(Property { id: "isScriptPlaying", name: "Script playing", data_type: "bool", value: b(s.script_playing), read_only: false })
+        out.push(Property { id: "voiceSyncStatus", name: "Voice Sync status", data_type: "int", value: "${voice_status_index(s.voice.status)}", read_only: true, info: enum_info(["Permission required", "Setup required", "Ready", "Error", "Not loaded", "Loading"].to_vec()) })
+        out.push(Property { id: "scrollSpeed", name: "Scroll speed", data_type: "int", value: "${s.scroll.speed_lines_per_min}", read_only: false, info: "{\"type\":\"range\",\"min\":1,\"max\":120,\"stepSize\":1}" })
+        out.push(Property { id: "scrollingMode", name: "Scrolling mode", data_type: "int", value: if s.scroll.mode == .VoiceSync { "1" } else { "0" }, read_only: false, info: enum_info(["Constant", "Voice Sync"].to_vec()) })
+        out.push(Property { id: "contentMode", name: "Content mode", data_type: "int", value: "${mode}", read_only: false, info: enum_info(["Script", "Chat", "Display"].to_vec()) })
+        out.push(Property { id: "isVirtualMode", name: "Virtual mode", data_type: "bool", value: b(d.kind == .VirtualPrompter), read_only: true })
+        out.push(Property { id: "scriptName", name: "Script name", data_type: "string", value: q(s.script_name(s.current_script)), read_only: true })
+    }
+    out
+}
+
+fn property_json(p: Property) -> str {
+    let out = "{\"propertyId\":${q(p.id)},\"name\":${q(p.name)},\"dataType\":\"${p.data_type}\",\"value\":${p.value},\"readOnly\":${b(p.read_only)},\"canReset\":${b(p.can_reset)}"
+    if !p.info.is_empty() {
+        out.push(",\"valueInfo\":${p.info}")
+    }
+    if !p.category.is_empty() {
+        out.push(",\"categoryId\":\"${p.category}\"")
+    }
+    out.push("}")
+    out
+}
+
+fn supported_properties(s: kitty_studio.model.Studio, d: kitty_studio.model.Device) -> str {
+    let out: Vec<str> = Vec.new()
+    for p in properties(s, d) {
+        out.push(property_json(p))
+    }
+    let categories: str = if is_camera(d) {
+        "{\"categoryId\":\"framing\",\"name\":\"Framing\",\"canReset\":true},{\"categoryId\":\"exposure\",\"name\":\"Exposure\",\"canReset\":true},{\"categoryId\":\"color\",\"name\":\"Color\",\"canReset\":true}"
+    } else {
+        ""
+    }
+    "{\"deviceId\":${q(d.id)},\"properties\":[${std.text.join(out, ",")}],\"categories\":[${categories}]}"
+}
+
+fn action_ids(s: kitty_studio.model.Studio, d: kitty_studio.model.Device) -> Vec<(str, str, str)> {
+    if is_camera(d) {
+        let out: Vec<(str, str, str)> = [("takeSnapshot", "Take snapshot", "")].to_vec()
+        if s.camera_has_focus {
+            out.push(("triggerAutofocus", "Trigger autofocus", ""))
+        }
+        out
+    } else {
+        [
+            ("jumpToStart", "Jump to start", ""),
+            ("jumpByLines", "Jump by lines", "{ \"lines\": int (negative = backward) }"),
+            ("glideByLines", "Smooth scrolling", "{ \"lines\": number (fractions allowed, negative = backward) }"),
+            ("jumpToNextParagraph", "Next paragraph", ""),
+            ("jumpToPreviousParagraph", "Previous paragraph", ""),
+        ].to_vec()
+    }
+}
+
+fn supported_actions(s: kitty_studio.model.Studio, d: kitty_studio.model.Device) -> str {
+    let out: Vec<str> = Vec.new()
+    for (id, name, info) in action_ids(s, d) {
+        let params: str = if info.is_empty() { "" } else { ",\"paramsInfo\":${q(info)}" }
+        out.push("{\"actionId\":\"${id}\",\"name\":\"${name}\",\"isEnabled\":true${params}}")
+    }
+    "{\"deviceId\":${q(d.id)},\"actions\":[${std.text.join(out, ",")}],\"categories\":[]}"
+}
+
+fn recording_json(s: kitty_studio.model.Studio) -> str {
+    "{\"isRecording\":${b(s.is_recording)},\"isRecordingAllowed\":${b(s.free_mb >= 300)},\"recordingDurationSec\":${s.active.seconds},\"recordingSizeBytes\":${s.active.bytes},\"usedDiskPercentage\":${s.used_disk_pct}}"
+}
+
+fn last_item_json(s: kitty_studio.model.Studio) -> str {
+    if s.last_item.is_empty() {
+        return "{}"
+    }
+    let slash = s.last_item.rfind("/") catch { NotFound => return "{\"recordingItemName\":${q(s.last_item)}}" }
+    let name: str = s.last_item[slash + 1..].clone()
+    "{\"recordingItemType\":\"${if name.ends_with(".jpg") { "snapshot" } else { "video" }}\",\"recordingItemName\":${q(name)}}"
+}
+
+fn signal_json(s: kitty_studio.model.Studio) -> str {
+    let .Some(_) = kitty_studio.devices.source(s) else { return "{\"hasSignal\":false}" }
+    let size = kitty_studio.host.frame_size(s.recording.max_resolution)
+    let x = size.find("x") catch { NotFound => return "{\"hasSignal\":false}" }
+    "{\"hasSignal\":true,\"video\":{\"width\":${size[0..x]},\"height\":${size[x + 1..]},\"framerate\":${s.recording.max_fps},\"isHdr\":false}}"
+}
+
+fn preview_json(s: kitty_studio.model.Studio) -> str {
+    "{\"volumePercentage\":${s.preview_volume},\"isMuted\":${b(s.preview_muted)},\"isFullscreen\":${b(s.preview_fullscreen)}}"
+}
+
+fn set_recording(mut s: kitty_studio.model.Studio, on: bool) -> () fails { Failure } {
+    if on != s.is_recording {
+        let reply = kitty_studio.rpc.handle_rpc(mut s, if on { "recording.start" } else { "recording.stop" })
+        if reply.starts_with("{\"error\"") {
+            fail not_allowed()
+        }
+    }
+}
+
+fn bool_value(v: std.json.Value) -> bool fails { Failure } {
+    v.as_bool() ?? fail invalid("Expected a bool value.")
+}
+
+fn int_value(v: std.json.Value, min: i64, max: i64, message: str) -> i64 fails { Failure } {
+    let n = v.as_i64() ?? fail invalid(message)
+    if n < min || n > max {
+        fail invalid(message)
+    }
+    n
+}
+
+fn set_property(mut s: kitty_studio.model.Studio, d: kitty_studio.model.Device, id: str, v: std.json.Value) -> () fails { Failure } {
+    let known: Option<Property> = .None
+    for p in properties(s, d) {
+        if p.id == id {
+            known = .Some(p.clone())
+        }
+    }
+    let .Some(p) = known else { fail invalid("Property '${id}' is not supported on device '${d.id}'.") }
+    if p.read_only {
+        fail invalid("Property '${id}' on device '${d.id}' is read-only and cannot be set.")
+    }
+    match id {
+        "isRecording" => set_recording(mut s, bool_value(v)?)?,
+        "previewVolumePercentage" => { s.preview_volume = int_value(v, 0, 100, "Expected an int value from 0 to 100.")?.to_u64() }
+        "previewIsMuted" => { s.preview_muted = bool_value(v)? }
+        "previewIsFullscreen" => { s.preview_fullscreen = bool_value(v)? }
+        "hudMode" => { s.hud_visible = int_value(v, 0, 1, "Expected a camera HUD mode.")? == 1 }
+        "framePreset" => {
+            let index = int_value(v, 0, s.framing_presets.len().to_i64() - 1, "Expected a camera frame preset index.")?
+            let preset = s.framing_presets[index.to_u64()].clone()
+            s.camera.zoom = preset.zoom
+            s.camera.pan = preset.pan
+            s.camera.tilt = preset.tilt
+        }
+        "autoExposureLock" => { s.camera.exposure_locked = bool_value(v)? }
+        "autoWhiteBalanceLock" => { s.camera.auto_white_balance = !bool_value(v)? }
+        "autoFocusLock" => { s.camera.focus_locked = bool_value(v)? }
+        "isScriptPlaying" => { s.script_playing = bool_value(v)? }
+        "scrollSpeed" => { s.scroll.speed_lines_per_min = int_value(v, 1, 120, "Expected an int value.")?.to_u64() }
+        "scrollingMode" => {
+            s.scroll.mode = if int_value(v, 0, 1, "The requested scrolling mode is not supported.")? == 1 { .VoiceSync } else { .Constant }
+        }
+        "contentMode" => {
+            s.prompter_mode = match int_value(v, 0, 2, "The requested content mode is not supported.")? {
+                0 => .Script,
+                1 => .Chat,
+                _ => .Display,
+            }
+        }
+        _ => (),
+    }
+}
+
+fn reset_category(mut s: kitty_studio.model.Studio, category: str) -> bool {
+    match category {
+        "framing" => {
+            s.camera.zoom = 100
+            s.camera.pan = 0
+            s.camera.tilt = 0
+            true
+        }
+        "exposure" => {
+            s.camera.exposure_locked = false
+            true
+        }
+        "color" => {
+            s.camera.auto_white_balance = true
+            true
+        }
+        "focus" => {
+            s.camera.focus_locked = false
+            s.camera_has_focus
+        }
+        _ => false,
+    }
+}
+
+fn invoke(mut s: kitty_studio.model.Studio, d: kitty_studio.model.Device, id: str, params: std.json.Value) -> str fails { Failure } {
+    let supported: bool = false
+    for (known, _, _) in action_ids(s, d) {
+        if known == id {
+            supported = true
+        }
+    }
+    if !supported {
+        fail invalid("Action '${id}' is not supported on device '${d.id}'.")
+    }
+    match id {
+        "takeSnapshot" => return take_snapshot(mut s)?,
+        "triggerAutofocus" => s.trigger_autofocus(),
+        "jumpToStart" => s.jump_to_start(),
+        "jumpToNextParagraph" => { let _ = s.jump_to_next_paragraph() }
+        "jumpToPreviousParagraph" => { let _ = s.jump_to_previous_paragraph() }
+        _ => {
+            let args = params.get("parameters") catch { NotFound => fail invalid("Action parameter 'lines' is missing.") }
+            let raw = args.get("lines") catch { NotFound => fail invalid("Action parameter 'lines' is missing.") }
+            let lines: i64 = if id == "jumpByLines" {
+                raw.as_i64() ?? fail invalid("Action parameter 'lines' must be an integer.")
+            } else {
+                // Positions are whole lines here, so fractions round.
+                let f = raw.as_f64() ?? fail invalid("Action parameter 'lines' must be a number.")
+                (if f < 0.0 { f - 0.5 } else { f + 0.5 }).to_i64()
+            }
+            let _ = s.jump_by_lines(lines)
+        }
+    }
+    "{}"
+}
+
+fn take_snapshot(mut s: kitty_studio.model.Studio) -> str fails { Failure } {
+    let reply = kitty_studio.rpc.handle_rpc(mut s, "recording.snapshot")
+    if reply.starts_with("{\"error\"") {
+        fail not_allowed()
+    }
+    "{\"snapshotName\":${q(s.pending_snapshot)}}"
+}
+
+fn toggle(mut list: Vec<str>, item: str, on: bool) {
+    list = list.filter({ x => x != item })
+    if on {
+        list.push(item.clone())
+    }
+}
+
+fn subscribe_property(s: kitty_studio.model.Studio, mut subs: Subscriptions, entry: std.json.Value) -> () fails { Failure } {
+    let shape = "propertyChanged requires 'deviceId', 'propertyId' and 'isEnabled'."
+    let id = text_param(entry, "propertyId") catch { Failure { .. } => fail invalid(shape) }
+    let on = (entry.get("isEnabled") catch { NotFound => fail invalid(shape) }).as_bool() ?? fail invalid(shape)
+    let d = device(s, entry)?
+    let supported: bool = false
+    for p in properties(s, d) {
+        if p.id == id {
+            supported = true
+        }
+    }
+    if !supported {
+        fail invalid("Property '${id}' is not supported on device '${d.id}'.")
+    }
+    toggle(mut subs.properties, "${d.id}\n${id}", on)
+}
+
+fn set_subscription(s: kitty_studio.model.Studio, mut subs: Subscriptions, params: std.json.Value) -> str fails { Failure } {
+    let .Object { keys, .. } = params else { fail invalid("Expected an object.") }
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        let entry = params.get(key) catch { NotFound => continue }
+        if key == "propertyChanged" {
+            if entry.is_array() {
+                for n in 0..entry.len() {
+                    let item = entry.at(n) catch { NotFound => continue }
+                    subscribe_property(s, mut subs, item)?
+                }
+            } else {
+                subscribe_property(s, mut subs, entry)?
+            }
+            continue
+        }
+        let known: bool = false
+        for e in EVENTS {
+            if e == key {
+                known = true
+            }
+        }
+        if !known {
+            fail invalid("Unknown subscription '${key}'.")
+        }
+        let on = (entry.get("isEnabled") catch { NotFound => fail invalid("Missing 'isEnabled'.") }).as_bool() ?? fail invalid("Expected a bool value.")
+        toggle(mut subs.events, key, on)
+    }
+    params.encode()
+}
+
+fn call(mut s: kitty_studio.model.Studio, mut subs: Subscriptions, method: str, params: std.json.Value) -> Option<str> fails { Failure } {
+    let result: str = match method {
+        "getApplicationInfo" => "{\"appID\":\"EST\",\"operatingSystem\":\"linux\",\"name\":\"Elgato Studio\",\"version\":\"2.1.0\",\"build\":2482,\"interfaceRevision\":${INTERFACE_REVISION}}",
+        "getRecordingInformation" => recording_json(s),
+        "setIsRecording" => {
+            let on = params.get("isRecording") catch { NotFound => fail invalid("Missing 'isRecording'.") }
+            set_recording(mut s, bool_value(on)?)?
+            "{\"isRecording\":${b(s.is_recording)}}"
+        }
+        "takeSnapshot" => take_snapshot(mut s)?,
+        "getLastRecordingItemInformation" => last_item_json(s),
+        "getSignalInformation" => signal_json(s),
+        "getPreviewInformation" => preview_json(s),
+        "setPreviewInformation" => {
+            let next = s.clone()
+            if params.get_view("volumePercentage") is .Some(v) {
+                next.preview_volume = int_value(v, 0, 100, "Expected an int value from 0 to 100.")?.to_u64()
+            }
+            if params.get_view("isMuted") is .Some(v) {
+                next.preview_muted = bool_value(v)?
+            }
+            if params.get_view("isFullscreen") is .Some(v) {
+                next.preview_fullscreen = bool_value(v)?
+            }
+            s = next
+            preview_json(s)
+        }
+        "getDevices" => devices_json(s),
+        "getSupportedProperties" => supported_properties(s, device(s, params)?),
+        "getSupportedActions" => supported_actions(s, device(s, params)?),
+        "getProperty" => property_value(s, device(s, params)?, text_param(params, "propertyId")?)?,
+        "setProperty" => {
+            let d = device(s, params)?
+            let id = text_param(params, "propertyId")?
+            let value = params.get("value") catch { NotFound => fail invalid("Missing 'value'.") }
+            set_property(mut s, d, id, value)?
+            property_value(s, d, id)?
+        }
+        "invokeAction" => {
+            let d = device(s, params)?
+            invoke(mut s, d, text_param(params, "actionId")?, params)?
+        }
+        "resetProperty" => {
+            let d = device(s, params)?
+            let id = text_param(params, "propertyId")?
+            let category: str = ""
+            for p in properties(s, d) {
+                if p.id == id && p.can_reset {
+                    category = p.category.clone()
+                }
+            }
+            if !reset_category(mut s, category) {
+                fail invalid("Property '${id}' on device '${d.id}' is unknown or cannot be reset.")
+            }
+            property_value(s, d, id)?
+        }
+        "resetCategory" => {
+            let d = device(s, params)?
+            let id = text_param(params, "categoryId")?
+            if !is_camera(d) || !reset_category(mut s, id) {
+                fail invalid("Category '${id}' on device '${d.id}' is unknown or cannot be reset.")
+            }
+            "{\"deviceId\":${q(d.id)},\"categoryId\":${q(id)}}"
+        }
+        "setSubscription" => set_subscription(s, mut subs, params)?,
+        _ => return .None,
+    }
+    .Some(result)
+}
+
+fn property_value(s: kitty_studio.model.Studio, d: kitty_studio.model.Device, id: str) -> str fails { Failure } {
+    for p in properties(s, d) {
+        if p.id == id {
+            return "{\"deviceId\":${q(d.id)},\"propertyId\":${q(id)},\"value\":${p.value}}"
+        }
+    }
+    fail invalid("Property '${id}' is not supported on device '${d.id}'.")
+}
+
+pub fn request_id(text: str) -> str {
+    let request = std.json.Value.parse(text) catch { std.json.Bad { .. } => return "null" }
+    match request.get_view("id") {
+        .Some(id) => if id.is_str() || id.is_number() { id.encode() } else { "null" },
+        .None => "null",
+    }
+}
+
+// Answers one message. Methods the plugin API does not have fall through to
+// this replica's own dotted methods in rpc.blood.
+pub fn handle(mut s: kitty_studio.model.Studio, mut subs: Subscriptions, text: str) -> Option<str> {
+    let request = std.json.Value.parse(text) catch { std.json.Bad { .. } => return kitty_studio.rpc.handle_jsonrpc(mut s, text) }
+    let method: str = match request.get_view("method") {
+        .Some(m) => m.as_str() ?? "",
+        .None => "",
+    }
+    let params = request.get("params") catch { NotFound => std.json.Value.Null }
+    let has_id: bool = request.get_view("id").is_some()
+    let answer = call(mut s, mut subs, method, params) catch {
+        Failure { code, message } => return if has_id { .Some(error_reply(request_id(text), code, message)) } else { .None }
+    }
+    match answer {
+        .Some(result) => if has_id { .Some("{\"jsonrpc\":\"2.0\",\"id\":${request_id(text)},\"result\":${result}}") } else { .None },
+        .None => kitty_studio.rpc.handle_jsonrpc(mut s, text),
+    }
+}
+
+pub fn error_reply(id: str, code: i64, message: str) -> str {
+    let quoted = q(message)
+    kitty_studio.rpc.envelope_error(id, code, quoted[1..quoted.len() - 1])
+}
+
+fn notification(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"${method}\",\"params\":${params}}"
+}
+
+// Notifications one connection should get for the step from `before` to `after`.
+pub fn notifications(before: kitty_studio.model.Studio, after: kitty_studio.model.Studio, subs: Subscriptions) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for e in subs.events {
+        let pair: (str, str) = match e {
+            "recordingInformationChanged" => (recording_json(before), recording_json(after)),
+            "lastRecordingItemInformationChanged" => (last_item_json(before), last_item_json(after)),
+            "signalInformationChanged" => (signal_json(before), signal_json(after)),
+            "previewInformationChanged" => (preview_json(before), preview_json(after)),
+            "devicesChanged" => (devices_json(before), devices_json(after)),
+            _ => ("", ""),
+        }
+        if pair.0 != pair.1 {
+            out.push(notification(e, pair.1))
+        }
+    }
+    for key in subs.properties {
+        for d in after.devices {
+            if !key.starts_with("${d.id}\n") {
+                continue
+            }
+            let id: str = key[d.id.len() + 1..].clone()
+            let now = property_value(after, d, id) catch { Failure { .. } => continue }
+            let same: bool = try { property_value(before, d, id)? == now } catch { Failure { .. } => false }
+            if !same {
+                out.push(notification("propertyChanged", now))
+            }
+        }
+    }
+    out
+}
+
+priv fn ask(mut s: kitty_studio.model.Studio, mut subs: Subscriptions, method: str, params: str) -> str {
+    handle(mut s, mut subs, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params}}") ?? ""
+}
+
+test "plugin handshake calls" {
+    let s = kitty_studio.ui.demo_studio()?
+    let subs = Subscriptions {}
+    let info = ask(mut s, mut subs, "getApplicationInfo", "{}")
+    assert info.contains("\"appID\":\"EST\"") && info.contains("\"interfaceRevision\":2")
+    let list = ask(mut s, mut subs, "getDevices", "{}")
+    assert list.contains("\"deviceId\":\"facecam4k\",\"deviceClass\":\"camera\"") && list.contains("PROMPTER_XL")
+    assert !list.contains("capture-4kx")
+    for id in ["facecam4k", "prompter-xl"] {
+        for m in ["getSupportedProperties", "getSupportedActions"] {
+            let reply = ask(mut s, mut subs, m, "{\"deviceId\":\"${id}\"}")
+            let parsed = std.json.Value.parse(reply)?
+            assert parsed.get("result")?.get("deviceId")?.as_str() == .Some(id.clone())
+        }
+    }
+}
+
+test "plugin properties: set, validate, reset" {
+    let s = kitty_studio.ui.demo_studio()?
+    let subs = Subscriptions {}
+    let set = ask(mut s, mut subs, "setProperty", "{\"deviceId\":\"facecam4k\",\"propertyId\":\"autoExposureLock\",\"value\":true}")
+    assert set.contains("\"value\":true") && s.camera.exposure_locked
+    ask(mut s, mut subs, "resetProperty", "{\"deviceId\":\"facecam4k\",\"propertyId\":\"autoExposureLock\"}")
+    assert !s.camera.exposure_locked
+    let range = ask(mut s, mut subs, "setProperty", "{\"deviceId\":\"facecam4k\",\"propertyId\":\"previewVolumePercentage\",\"value\":101}")
+    assert range.contains("-32602") && range.contains("Expected an int value from 0 to 100.") && s.preview_volume == 80
+    assert ask(mut s, mut subs, "setProperty", "{\"deviceId\":\"facecam4k\",\"propertyId\":\"usedDiskPercentage\",\"value\":1}").contains("read-only")
+    assert ask(mut s, mut subs, "getProperty", "{\"propertyId\":\"hudMode\"}").contains("Missing 'deviceId'.")
+    assert ask(mut s, mut subs, "getProperty", "{\"deviceId\":\"x\",\"propertyId\":\"hudMode\"}").contains("Call getDevices")
+    ask(mut s, mut subs, "setProperty", "{\"deviceId\":\"facecam4k\",\"propertyId\":\"framePreset\",\"value\":0}")
+    assert s.camera.zoom == 150
+    ask(mut s, mut subs, "resetCategory", "{\"deviceId\":\"facecam4k\",\"categoryId\":\"framing\"}")
+    assert s.camera.zoom == 100
+}
+
+test "plugin actions" {
+    let s = kitty_studio.ui.demo_studio()?
+    let subs = Subscriptions {}
+    ask(mut s, mut subs, "invokeAction", "{\"deviceId\":\"prompter-xl\",\"actionId\":\"jumpByLines\",\"parameters\":{\"lines\":2}}")
+    assert s.scroll_line == 2
+    ask(mut s, mut subs, "invokeAction", "{\"deviceId\":\"prompter-xl\",\"actionId\":\"glideByLines\",\"parameters\":{\"lines\":-1.2}}")
+    assert s.scroll_line == 1
+    assert ask(mut s, mut subs, "invokeAction", "{\"deviceId\":\"prompter-xl\",\"actionId\":\"jumpByLines\",\"parameters\":{\"lines\":1.5}}").contains("must be an integer")
+    let shot = ask(mut s, mut subs, "takeSnapshot", "{}")
+    assert shot.contains("snapshotName") && !s.pending_snapshot.is_empty()
+    assert ask(mut s, mut subs, "studio.state", "{}").contains("isRecording")
+    assert ask(mut s, mut subs, "nope", "{}").contains("-32601")
+}
+
+test "plugin subscriptions notify only what changed" {
+    let s = kitty_studio.ui.demo_studio()?
+    let subs = Subscriptions {}
+    let reply = ask(mut s, mut subs, "setSubscription", "{\"recordingInformationChanged\":{\"isEnabled\":true},\"propertyChanged\":{\"deviceId\":\"facecam4k\",\"propertyId\":\"previewIsMuted\",\"isEnabled\":true}}")
+    assert !reply.contains("error") && subs.events.len() == 1 && subs.properties.len() == 1
+    let before = s.clone()
+    assert notifications(before, s, subs).is_empty()
+    ask(mut s, mut subs, "setPreviewInformation", "{\"isMuted\":true}")
+    ask(mut s, mut subs, "setIsRecording", "{\"isRecording\":true}")
+    let sent = notifications(before, s, subs)
+    assert sent.len() == 2 && sent[0].contains("recordingInformationChanged") && sent[1].contains("\"propertyId\":\"previewIsMuted\",\"value\":true")
+    ask(mut s, mut subs, "setSubscription", "{\"recordingInformationChanged\":{\"isEnabled\":false}}")
+    assert subs.events.is_empty()
+    assert ask(mut s, mut subs, "setSubscription", "{\"propertyChanged\":{\"deviceId\":\"facecam4k\"}}").contains("requires")
+}

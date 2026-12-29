@@ -1,0 +1,362 @@
+namespace kitty_studio.library
+
+// Script library on disk, mirroring the original: scripts live as files in
+// a library folder (markdown content, editable externally) plus a JSON
+// index with metadata. External edits are detected by comparing file
+// content with the in-memory blocks (the original shows a "File changed
+// externally" dialog; here changed ids are reported).
+
+pub fn blocks_to_markdown(blocks: Vec<kitty_studio.model.ScriptBlock>) -> str {
+    let lines: Vec<str> = Vec.new()
+    for b in blocks {
+        match b.kind {
+            .Heading1 => lines.push("# ${b.text}"),
+            .Heading2 => lines.push("## ${b.text}"),
+            .Heading3 => lines.push("### ${b.text}"),
+            .Quote => lines.push("> ${b.text}"),
+            .BulletList => lines.push("- ${b.text}"),
+            .NumberedList => lines.push("1. ${b.text}"),
+            .CodeBlock => {
+                lines.push("```")
+                lines.push(b.text.clone())
+                lines.push("```")
+            }
+            .Divider => lines.push("---"),
+            .Table => lines.push("| ${b.text} |"),
+            .Paragraph => lines.push(b.text.clone()),
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+fn parse_header(line: str) -> (str, bool, u64, u64, str) {
+    // <!-- id: X favorite: true created: N modified: N folder: Y -->
+    let id = kitty_studio.library.header_str(line, "id:")
+    let fav = kitty_studio.library.header_str(line, "favorite:") == "true"
+    let created = kitty_studio.library.header_u64(line, "created:")
+    let modified = kitty_studio.library.header_u64(line, "modified:")
+    let folder = kitty_studio.library.header_str(line, "folder:")
+    (id, fav, created, modified, folder)
+}
+
+// Value after `key`, up to the next known key or the end of the comment, so
+// names and folders may contain spaces.
+fn header_str(line: str, key: str) -> str {
+    let at = line.find(" ${key}") catch { NotFound => return "" }
+    let from: u64 = at + 1 + key.len()
+    let end: u64 = line.find_from("-->", from) catch { NotFound => line.len() }
+    for next in [" name:", " favorite:", " created:", " modified:", " folder:"] {
+        let hit = line.find_from(next, from) catch { NotFound => end }
+        if hit < end {
+            end = hit
+        }
+    }
+    line[from..end].trim()
+}
+
+fn header_u64(line: str, key: str) -> u64 {
+    let raw = kitty_studio.library.header_str(line, key)
+    std.num.parse_u64(raw) catch { Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+pub fn script_to_markdown(scr: kitty_studio.model.PrompterScript) -> str {
+    let fav: str = if scr.favorite { "true" } else { "false" }
+    let header = "<!-- id: ${scr.id} name: ${scr.name} favorite: ${fav} created: ${scr.created_at} modified: ${scr.modified_at} folder: ${scr.folder} -->"
+    let body = kitty_studio.library.blocks_to_markdown(scr.blocks)
+    if body.is_empty() {
+        "${header}\n"
+    } else {
+        "${header}\n${body}\n"
+    }
+}
+
+pub fn markdown_to_script(fallback_id: str, text: str) -> kitty_studio.model.PrompterScript {
+    let id: str = fallback_id.clone()
+    let name: str = ""
+    let favorite: bool = false
+    let created: u64 = 0
+    let modified: u64 = 0
+    let folder: str = "Scripts"
+    let blocks: Vec<kitty_studio.model.ScriptBlock> = Vec.new()
+    let in_code: bool = false
+    let header_done: bool = false
+    let code_lines: Vec<str> = Vec.new()
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if !header_done && line.starts_with("<!-- id:") {
+            header_done = true
+            let (hid, hfav, hcreated, hmodified, hfolder) = kitty_studio.library.parse_header(line)
+            if !hid.is_empty() {
+                id = hid
+            }
+            favorite = hfav
+            created = hcreated
+            modified = hmodified
+            if !hfolder.is_empty() {
+                folder = hfolder
+            }
+            let hname = kitty_studio.library.header_str(line, "name:")
+            if !hname.is_empty() {
+                name = hname
+            }
+            continue
+        }
+        if line == "```" {
+            if in_code {
+                blocks.push(kitty_studio.model.ScriptBlock.new(.CodeBlock, std.text.join(code_lines, "\n")))
+                code_lines.clear()
+                in_code = false
+            } else {
+                in_code = true
+            }
+            continue
+        }
+        if in_code {
+            code_lines.push(raw_line.clone())
+            continue
+        }
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("### ") {
+            blocks.push(kitty_studio.model.ScriptBlock.new(.Heading3, line[4..].trim()))
+        } else if line.starts_with("## ") {
+            blocks.push(kitty_studio.model.ScriptBlock.new(.Heading2, line[3..].trim()))
+        } else if line.starts_with("# ") {
+            blocks.push(kitty_studio.model.ScriptBlock.new(.Heading1, line[2..].trim()))
+            if name.is_empty() {
+                name = line[2..].trim().clone()
+            }
+        } else if line.starts_with("> ") {
+            blocks.push(kitty_studio.model.ScriptBlock.new(.Quote, line[2..].trim()))
+        } else if line.starts_with("- ") {
+            blocks.push(kitty_studio.model.ScriptBlock.new(.BulletList, line[2..].trim()))
+        } else if line.starts_with("1. ") {
+            blocks.push(kitty_studio.model.ScriptBlock.new(.NumberedList, line[3..].trim()))
+        } else if line.len() > 3 && line.starts_with("| ") && line.ends_with(" |") {
+            blocks.push(kitty_studio.model.ScriptBlock.new(.Table, line[2..line.len() - 2].clone()))
+        } else if line == "---" {
+            blocks.push(kitty_studio.model.ScriptBlock.new(.Divider, ""))
+        } else {
+            blocks.push(kitty_studio.model.ScriptBlock.new(.Paragraph, line))
+        }
+    }
+    if in_code {
+        blocks.push(kitty_studio.model.ScriptBlock.new(.CodeBlock, std.text.join(code_lines, "\n")))
+    }
+    kitty_studio.model.PrompterScript { id, name, blocks, favorite, created_at: created, modified_at: modified, folder, unsaved: false }
+}
+
+fn script_path(dir: str, id: str) -> str {
+    std.path.join(dir, "${id}.md")
+}
+
+fn is_unreadable(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }
+    if !exists {
+        return false
+    }
+    try {
+        let _ = std.sys.Fs.read_text(path)?
+        false
+    } catch { std.sys.IoError { .. } | Malformed { .. } => true }
+}
+
+pub fn save_library(s: kitty_studio.model.Studio, dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    for sc in s.scripts {
+        let path = kitty_studio.library.script_path(dir, sc.id)
+        // A file we cannot read as text was changed by someone else; saving
+        // over it would destroy content that was never loaded.
+        if kitty_studio.library.is_unreadable(path) {
+            continue
+        }
+        std.sys.write_text(path, kitty_studio.library.script_to_markdown(sc))?
+    }
+    kitty_studio.store.save_scripts(s.scripts, std.path.join(dir, "scripts.json"))?
+    std.sys.write_text(std.path.join(dir, "devices.json"), std.json.encode(s.devices))?
+}
+
+// Framing presets live apart from the scripts: they belong to the camera.
+pub fn save_presets(s: kitty_studio.model.Studio, dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "presets.json"), std.json.encode(s.framing_presets))?
+}
+
+pub fn load_presets(dir: str) -> Vec<kitty_studio.model.FramingPreset> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Malformed } {
+    let path = std.path.join(dir, "presets.json")
+    if !std.sys.Fs.exists(path)? {
+        return Vec.new()
+    }
+    std.json.decode<Vec<kitty_studio.model.FramingPreset>>(std.sys.Fs.read_text(path)?)?
+}
+
+pub fn load_library(dir: str) -> kitty_studio.model.Studio needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Malformed } {
+    let s = kitty_studio.model.Studio.new()
+    let scripts = kitty_studio.store.load_scripts(std.path.join(dir, "scripts.json"))?
+    s.scripts = scripts
+    match s.scripts.get_cloned(0) {
+        .Some(first) => {
+            s.current_script = first.id.clone()
+        }
+        .None => ()
+    }
+    let dev_text = std.sys.Fs.read_text(std.path.join(dir, "devices.json"))?
+    let devices = std.json.decode<Vec<kitty_studio.model.Device>>(dev_text)?
+    s.devices = devices
+    match s.devices.get_cloned(0) {
+        .Some(first) => {
+            s.selected_device = first.id.clone()
+        }
+        .None => ()
+    }
+    let saved_settings = kitty_studio.store.load_settings_or_default(std.path.join(dir, "settings.json"))
+    s.recording = saved_settings.recording.clone()
+    s.theme = saved_settings.theme
+    s
+}
+
+pub fn import_markdown_files(dir: str) -> Vec<kitty_studio.model.PrompterScript> needs { std.sys.Fs } {
+    let out: Vec<kitty_studio.model.PrompterScript> = Vec.new()
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if e.name.ends_with(".md") {
+            let path = std.path.join(dir, e.name)
+            let text: str = ""
+            let read_failed: bool = false
+            try {
+                text = std.sys.Fs.read_text(path)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    read_failed = true
+                }
+                Malformed { .. } => {
+                    read_failed = true
+                }
+            }
+            if read_failed || text.is_empty() {
+                continue
+            }
+            let fallback_id: str = e.name[0..e.name.len() - 3].clone()
+            let script = kitty_studio.library.markdown_to_script(fallback_id, text)
+            script.id = fallback_id.clone()
+            if script.name.is_empty() {
+                script.name = fallback_id.clone()
+            }
+            out.push(script)
+        }
+    }
+    out
+}
+
+// `.None` when `dir` holds no library yet. A library that exists but cannot be
+// loaded fails instead, so callers never replace it with demo content.
+pub fn load_library_or_none(dir: str) -> Option<kitty_studio.model.Studio> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Malformed } {
+    if !std.sys.Fs.exists(std.path.join(dir, "scripts.json"))? {
+        return .None
+    }
+    .Some(kitty_studio.library.load_library(dir)?)
+}
+
+// Block content as it reads back from disk, for comparing the two sides.
+fn canonical(blocks: Vec<kitty_studio.model.ScriptBlock>) -> str {
+    let text = kitty_studio.library.blocks_to_markdown(blocks)
+    kitty_studio.library.blocks_to_markdown(kitty_studio.library.markdown_to_script("", text).blocks)
+}
+
+// Applies edits made outside the app: changed .md files replace the blocks in
+// memory and new ones are added. The file name is the id, so a copied file
+// does not overwrite its original. Returns the ids taken from disk.
+pub fn sync_from_disk(mut s: kitty_studio.model.Studio, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    for found in kitty_studio.library.import_markdown_files(dir) {
+        let known: bool = false
+        for sc in mut s.scripts {
+            if sc.id == found.id {
+                known = true
+                if kitty_studio.library.canonical(sc.blocks) != kitty_studio.library.blocks_to_markdown(found.blocks) {
+                    sc.blocks = found.blocks.clone()
+                    out.push(sc.id.clone())
+                }
+            }
+        }
+        if !known {
+            out.push(found.id.clone())
+            s.add_script(found)
+        }
+    }
+    out
+}
+
+test "markdown roundtrip for script blocks" {
+    let scr = kitty_studio.model.PrompterScript {
+        id: "demo",
+        name: "Demo",
+        blocks: [
+            kitty_studio.model.ScriptBlock.new(.Heading1, "Title"),
+            kitty_studio.model.ScriptBlock.new(.Paragraph, "Hello world"),
+            kitty_studio.model.ScriptBlock.new(.BulletList, "first item"),
+            kitty_studio.model.ScriptBlock.new(.CodeBlock, "let x = 1"),
+            kitty_studio.model.ScriptBlock.new(.Divider, ""),
+        ].to_vec(),
+        favorite: true,
+        created_at: 11,
+        modified_at: 22,
+        folder: "Scripts",
+        unsaved: false,
+    }
+    let md = kitty_studio.library.script_to_markdown(scr)
+    let back = kitty_studio.library.markdown_to_script("other", md)
+    assert back.id == "demo" && back.name == "Demo" && back.favorite && back.created_at == 11
+    assert back.blocks.len() == 5
+    let picked = back.blocks.get_cloned(3) ?? kitty_studio.model.ScriptBlock.new(.Paragraph, "")
+    assert picked.kind == .CodeBlock && picked.text == "let x = 1"
+}
+
+test "library save, external edit detection, load" {
+    provide { std.sys.MemFs } {
+        let s = kitty_studio.model.Studio.new()
+        s.add_script(kitty_studio.model.PrompterScript { id: "s1", name: "Demo", blocks: [kitty_studio.model.ScriptBlock.new(.Paragraph, "version one")].to_vec(), favorite: false, created_at: 1, modified_at: 2, folder: "Scripts", unsaved: false })
+        s.add_device(kitty_studio.model.Device { id: "d1", name: "Facecam", kind: .Camera, model: "Facecam 4K", serial: "SN", firmware: "1.0", usb_speed: "USB3" })?
+        kitty_studio.library.save_library(s, "lib")?
+        assert kitty_studio.library.sync_from_disk(mut s, "lib").is_empty()
+        std.sys.write_text("lib/s1.md", "<!-- id: s1 -->\nchanged externally")?
+        std.sys.write_text("lib/copy.md", "<!-- id: s1 name: My Copy favorite: false created: 1 modified: 2 folder: Scripts -->\nother text")?
+        let loaded = kitty_studio.library.load_library("lib")?
+        assert loaded.scripts.len() == 1 && loaded.devices.len() == 1 && loaded.selected_device == "d1"
+        let changed = kitty_studio.library.sync_from_disk(mut loaded, "lib")
+        // Listing order is the file system's, so compare as a set.
+        assert changed.len() == 2 && changed.contains("copy") && changed.contains("s1")
+        assert loaded.scripts.len() == 2 && loaded.scripts[1].name == "My Copy"
+        // Saving after the sync keeps the outside edit.
+        kitty_studio.library.save_library(loaded, "lib")?
+        assert std.sys.Fs.read_text("lib/s1.md")?.contains("changed externally")
+        assert kitty_studio.library.sync_from_disk(mut loaded, "lib").is_empty()
+    }
+}
+
+test "absent library is none, damaged library is an error" {
+    provide { std.sys.MemFs } {
+        assert kitty_studio.library.load_library_or_none("nope-lib")?.is_none()
+        std.sys.Fs.make_dir_all("bad")?
+        std.sys.write_text("bad/scripts.json", "{oops")?
+        let refused: bool = try {
+            let _ = kitty_studio.library.load_library_or_none("bad")?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+            _ => ?
+        }
+        assert refused
+    }
+}
+
+test "header names keep spaces and code keeps indentation" {
+    let blocks = [
+        kitty_studio.model.ScriptBlock.new(.CodeBlock, "if x:\n    go()"),
+        kitty_studio.model.ScriptBlock.new(.Table, "a | b"),
+    ].to_vec()
+    let scr = kitty_studio.model.PrompterScript { id: "n", name: "Beta Notes v2", blocks, favorite: true, created_at: 3, modified_at: 4, folder: "My Scripts", unsaved: false }
+    let back = markdown_to_script("x", script_to_markdown(scr))
+    assert back == scr
+}

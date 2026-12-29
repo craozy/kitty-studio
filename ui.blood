@@ -1,0 +1,273 @@
+namespace kitty_studio.ui
+
+pub fn error_label(e: kitty_studio.model.StudioError) -> str {
+    match e {
+        .NoDevice => "no device connected",
+        .DuplicateDevice => "device already added",
+        .NoSuchScript => "no such script",
+        .NoSuchPreset => "no such preset",
+        .AlreadyRecording => "already recording",
+        .NotRecording => "not recording",
+        .StorageFull => "storage full (under 300 MB free)",
+        .InvalidFilenamePrefix => "filename prefix must not contain /",
+        .DuplicateShortcut => "shortcut already exists for this action",
+        .ShortcutConflict(other) => "shortcut already used by ${other}",
+        .InvalidValue => "invalid value",
+    }
+}
+
+pub fn demo_studio() -> kitty_studio.model.Studio fails { kitty_studio.model.StudioError } {
+    let s = kitty_studio.model.Studio.new()
+    s.add_device(kitty_studio.model.Device { id: "capture-4kx", name: "Game Capture 4K X", kind: .CaptureCard, model: "Game Capture 4K X", serial: "ELG4KX0001", firmware: "1.2.0", usb_speed: "USB 3.0" })?
+    s.add_device(kitty_studio.model.Device { id: "facecam4k", name: "Facecam 4K", kind: .Camera, model: "Facecam 4K", serial: "ELGFC4K001", firmware: "2.0.1", usb_speed: "USB 3.0" })?
+    s.add_device(kitty_studio.model.Device { id: "prompter-xl", name: "Prompter XL", kind: .Prompter, model: "Prompter XL", serial: "ELGPRXL01", firmware: "3.1.0", usb_speed: "USB-C" })?
+    s.add_device(kitty_studio.model.Device { id: "virtual-prompter", name: "Virtual Prompter", kind: .VirtualPrompter, model: "Virtual Prompter", serial: "-", firmware: "-", usb_speed: "-" })?
+    s.rename_device("virtual-prompter", "Virtual Prompter 1")?
+    s.select_device("capture-4kx")?
+    s.add_script(kitty_studio.model.PrompterScript {
+        id: "welcome",
+        name: "Welcome",
+        blocks: [
+            kitty_studio.model.ScriptBlock.new(.Heading1, "Welcome to the stream"),
+            kitty_studio.model.ScriptBlock.new(.Paragraph, "Good evening everyone, welcome back to the channel. Today we are going to razor-test the new capture card setup live."),
+            kitty_studio.model.ScriptBlock.new(.Heading2, "First segment"),
+            kitty_studio.model.ScriptBlock.new(.Paragraph, "Wave at the camera and check the audio levels."),
+        ].to_vec(),
+        favorite: true,
+        created_at: 1000,
+        modified_at: 2000,
+        folder: "Scripts",
+        unsaved: false,
+    })
+    s.add_script(kitty_studio.model.PrompterScript {
+        id: "beta-notes",
+        name: "Beta Notes",
+        blocks: [kitty_studio.model.ScriptBlock.new(.Paragraph, "Remember to test the chat overlay before going live.")].to_vec(),
+        favorite: false,
+        created_at: 3000,
+        modified_at: 4000,
+        folder: "Scripts",
+        unsaved: false,
+    })
+    s.toggle_favorite("beta-notes")?
+    s.camera.zoom = 150
+    s.camera.pan = -10
+    s.add_framing_preset("Close-up")
+    s.camera.zoom = 100
+    s.camera.pan = 0
+    s.apply_framing_preset("Close-up")?
+    s.camera.focus_distance = 30
+    s.add_focus_preset("Near")
+    s.camera.focus_distance = 80
+    s.apply_focus_preset("Near")?
+    s
+}
+
+pub fn render_devices(s: kitty_studio.model.Studio) -> str {
+    let lines: Vec<str> = Vec.new()
+    lines.push("Elgato devices")
+    for d in s.devices {
+        let mark: str = if d.id == s.selected_device { "*" } else { " " }
+        lines.push("${mark} ${d.name} (${kitty_studio.model.device_kind_label(d.kind)}, ${d.model})")
+        lines.push("    serial ${d.serial} - firmware ${d.firmware} - ${d.usb_speed}")
+    }
+    lines.push("")
+    lines.push("Tools: Prompter scripts - Marketplace (signed out) - Shortcuts (${s.shortcuts.len()})")
+    std.text.join(lines, "\n")
+}
+
+pub fn render_capture_inspector(s: kitty_studio.model.Studio) -> str {
+    let c = s.capture
+    let audio: str = match c.audio_input {
+        .Hdmi => "HDMI audio",
+        .Analog => "Analog audio",
+        .None => "No audio",
+    }
+    let range: str = match c.color_range {
+        .Auto => "Auto",
+        .Expand => "Expand (limited 16-235 to full 0-255)",
+        .Shrink => "Shrink (full 0-255 to limited 16-235)",
+    }
+    let edid: str = match c.edid_mode {
+        .Merged => "Merged (recommended)",
+        .Display => "Display",
+        .Internal => "Internal",
+    }
+    let vrr: str = match c.vrr_mode {
+        .Auto => "Auto (recommended)",
+        .On => "On",
+        .Off => "Off",
+    }
+    let hdr: str = if c.hdr_tonemapping { "On (play HDR, capture SDR)" } else { "Off (play HDR, capture HDR)" }
+    std.text.join([
+        "Inspector - Capture card",
+        "Video: input source HDMI IN - ${if s.is_recording { "recording" } else { "preview" }}",
+        "Audio input: ${audio} (gain ${c.audio_gain})",
+        "HDMI color range: ${range}",
+        "Input EDID mode: ${edid}",
+        "VRR Mode: ${vrr}",
+        "HDR tone mapping: ${hdr}",
+        "USB 10 Gbps Mode: ${if c.usb10g_mode { "on" } else { "off" }}",
+        "Picture: brightness ${c.brightness} - contrast ${c.contrast} - saturation ${c.saturation}",
+    ].to_vec(), "\n")
+}
+
+pub fn render_camera_inspector(s: kitty_studio.model.Studio) -> str {
+    let cam = s.camera
+    let metering: str = match cam.metering {
+        .CenterWeighted => "Center-weighted average",
+        .Center => "Center",
+        .Average => "Average",
+        .Spot => "Spot",
+    }
+    let nr: str = match cam.noise_reduction {
+        .Off => "Off",
+        .Light => "Light",
+        .Medium => "Medium",
+        .High => "High",
+    }
+    let flicker: str = match cam.anti_flicker {
+        .Off => "Off",
+        .Hz50 => "50 Hz",
+        .Hz60 => "60 Hz",
+    }
+    let badges = std.text.join(kitty_studio.model.hud_badges(cam), " ")
+    let badge_line: str = if badges.is_empty() { "Camera HUD: no badges" } else { "Camera HUD: ${badges}" }
+    std.text.join([
+        "Inspector - Camera",
+        badge_line,
+        "Framing: zoom ${cam.zoom}% - pan ${cam.pan} - tilt ${cam.tilt} (presets: ${s.framing_presets.len()})",
+        "Exposure: auto ${if cam.auto_exposure { "on" } else { "off" }} - metering ${metering} - compensation ${cam.exposure_compensation} - shutter ${cam.shutter_speed} - ISO ${cam.iso}",
+        "Color: AWB ${if cam.auto_white_balance { "auto" } else { "manual" }} - temperature ${cam.temperature} - tint ${cam.tint}",
+        "Picture: vibrancy ${cam.vibrancy} - contrast ${cam.contrast} - saturation ${cam.saturation} - brightness ${cam.brightness}",
+        "Detail: sharpness ${cam.sharpness} - noise reduction ${nr}",
+        if s.camera_has_focus { "Focus: auto ${if cam.auto_focus { "on" } else { "off" }} - distance ${cam.focus_distance} (presets: ${s.focus_presets.len()})" } else { "Focus: this camera has no focus control" },
+        "Anti-flicker: ${flicker} - Status LED brightness ${cam.led_brightness}",
+    ].to_vec(), "\n")
+}
+
+pub fn render_recording(s: kitty_studio.model.Studio) -> str {
+    let rec = s.recording
+    let state: str = if s.is_recording { "recording" } else { "idle" }
+    let est = kitty_studio.model.estimated_mb_per_min(rec.max_resolution, rec.max_fps, rec.quality)
+    std.text.join([
+        "Recording (${state})",
+        "Codec ${kitty_studio.model.codec_label(rec.codec)} - quality ${kitty_studio.model.quality_label(rec.quality)} - max ${kitty_studio.model.resolution_label(rec.max_resolution)} @ ${rec.max_fps} fps",
+        "Save location: ${rec.save_path} - prefix \"${rec.filename_prefix}\" - ~${est} MB/min",
+        "Preview volume ${s.preview_volume}%${if s.preview_muted { " (muted)" } else { "" }} - snapshot available",
+    ].to_vec(), "\n")
+}
+
+pub fn render_prompter(s: kitty_studio.model.Studio) -> str {
+    let mode: str = match s.prompter_mode {
+        .Script => "Script",
+        .Chat => "Chat",
+        .Display => "Display",
+    }
+    let scroll_mode: str = match s.scroll.mode {
+        .Constant => "Constant",
+        .VoiceSync => "Voice Sync",
+    }
+    let current_line: str = "current script: none"
+    for sc in s.scripts {
+        if sc.id == s.current_script {
+            let mins = sc.reading_time_minutes()
+            let read_line: str = if mins == 0 { "< 1 min read" } else { "${mins} min read" }
+            current_line = "${sc.name} - ${sc.word_count()} words - ${sc.char_count()} characters - ${sc.blocks.len()} blocks - ${read_line}"
+        }
+    }
+    std.text.join([
+        "Prompter - ${mode} mode",
+        current_line,
+        "Scrolling: ${scroll_mode} at ${s.scroll.speed_lines_per_min} lines/min - countdown ${s.scroll.countdown_seconds}s - loop ${if s.scroll.loop_script { "on" } else { "off" }}",
+        "Chat: ${s.chat.channel} (emotes 7TV/BTTV/FFZ ${if s.chat.seven_tv_emotes && s.chat.bttv_emotes && s.chat.ffz_emotes { "on" } else { "custom" }})",
+        "Scripts in library: ${s.scripts.len()}",
+        scroll_demo_line(s),
+        kitty_studio.voice.status_label(s),
+    ].to_vec(), "\n")
+}
+
+pub fn scroll_demo_line(s: kitty_studio.model.Studio) -> str {
+    let total: u64 = 0
+    for sc in s.scripts {
+        if sc.id == s.current_script {
+            total = sc.blocks.len()
+        }
+    }
+    let offset = kitty_studio.model.scroll_offset_lines(30, s.scroll.speed_lines_per_min, s.scroll.countdown_seconds, total, s.scroll.loop_script)
+    "Scroll offset after 30 s (constant pacing): line ${offset} of ${total}"
+}
+
+pub fn render_scripts(s: kitty_studio.model.Studio) -> str {
+    let sorted = kitty_studio.model.sorted_scripts(s.scripts, .Name, .Ascending)
+    let lines: Vec<str> = Vec.new()
+    lines.push("Scripts (name order)")
+    for sc in sorted {
+        let fav: str = if sc.favorite { " [favorite]" } else { "" }
+        lines.push("- ${sc.name}${fav} (${sc.word_count()} words, ${sc.blocks.len()} blocks)")
+    }
+    lines.push("Outline of current script:")
+    for sc in s.scripts {
+        if sc.id == s.current_script {
+            for (depth, title) in sc.outline() {
+                lines.push("  H${depth} ${title}")
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn render_shortcuts(s: kitty_studio.model.Studio) -> str {
+    let lines: Vec<str> = Vec.new()
+    lines.push("Shortcuts")
+    if s.shortcuts.is_empty() {
+        lines.push("No shortcuts yet")
+    }
+    for b in s.shortcuts {
+        lines.push("- ${b.combo} -> ${b.action} (${b.device_id})")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn render_dashboard(s: kitty_studio.model.Studio) -> str {
+    let selected_line: str = "No device selected"
+    match s.selected() {
+        .Some(d) => {
+            selected_line = "Selected: ${d.name} (${d.model}, firmware ${d.firmware})"
+        }
+        .None => ()
+    }
+    std.text.join([
+        "kitty-studio",
+        selected_line,
+        render_devices(s),
+        "",
+        render_recording(s),
+        "",
+        render_capture_inspector(s),
+        "",
+        render_prompter(s),
+    ].to_vec(), "\n")
+}
+
+pub fn usage() -> str {
+    "commands: devices | capture | camera | recording | record [SECONDS] | snapshot | prompter | scripts | settings | shortcuts | rpc METHOD [PARAMS] | serve [port] | voice [SOURCE] | gui | tui [preview] | preview | library | usb | uvc [list|get NAME|set NAME VALUE] [/dev/videoN] | chat [twitch-channel | youtube VIDEO | kick CHANNEL | ingest PLATFORM FILE] | help\nrpc methods: studio.state recording.start recording.stop recording.snapshot prompter.mode.script prompter.mode.chat prompter.mode.display scripts.list\n"
+}
+
+test "dashboard renders devices, recording and prompter" {
+    let s = demo_studio()?
+    let text = render_dashboard(s)
+    assert text.contains("kitty-studio")
+    assert text.contains("Game Capture 4K X")
+    assert text.contains("Facecam 4K")
+    assert text.contains("Prompter XL")
+    assert text.contains("Recording (idle)")
+    assert text.contains("current script: none") == false
+}
+
+test "inspector renders capture and camera sections" {
+    let s = demo_studio()?
+    assert render_capture_inspector(s).contains("HDMI color range")
+    assert render_camera_inspector(s).contains("Camera HUD: AE AF AWB")
+    assert render_scripts(s).contains("H1 Welcome to the stream")
+}

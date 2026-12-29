@@ -1,0 +1,550 @@
+namespace kitty_studio.chat
+
+// Chat feed support for the prompter Chat mode (Twitch / YouTube / Kick
+// channels, emote providers 7TV/BetterTTV/FFZ and appearance toggles are in
+// model.ChatSettings). Parsers are transport-agnostic and unit-tested.
+//
+// The live Twitch client uses plain IRC on port 6667: Twitch's TLS and WSS
+// endpoints negotiate TLS 1.2 at most, while Blood's TLS stack is 1.3 only.
+// It therefore reads public chat with the anonymous justinfan login and
+// never sends credentials.
+
+pub fn detect_emotes(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for w in text.split(" ") {
+        let word = w.trim()
+        match word {
+            "Kappa" => out.push("Kappa"),
+            "KEKW" => out.push("KEKW"),
+            "LUL" => out.push("LUL"),
+            "PogChamp" => out.push("PogChamp"),
+            "Pog" => out.push("Pog"),
+            "Kreygasm" => out.push("Kreygasm"),
+            "4Head" => out.push("4Head"),
+            _ => (),
+        }
+    }
+    out
+}
+
+pub fn append_feed(mut s: kitty_studio.model.Studio, msg: kitty_studio.model.ChatMessage) -> () {
+    s.chat_log.push(msg.clone())
+    if s.chat_log.len() > 200 {
+        let trimmed = s.chat_log.slice(1, s.chat_log.len())
+        s.chat_log = trimmed
+    }
+}
+
+pub fn ingest_payload(platform: kitty_studio.model.ChatPlatform, payload: str) -> Vec<kitty_studio.model.ChatMessage> {
+    match platform {
+        .Twitch => {
+            // One read or capture can carry several IRC lines.
+            let out: Vec<kitty_studio.model.ChatMessage> = Vec.new()
+            for line in payload.lines() {
+                match kitty_studio.chat.parse_twitch_irc(line) {
+                    .Some(msg) => out.push(msg),
+                    .None => (),
+                }
+            }
+            out
+        }
+        .YouTube => {
+            kitty_studio.chat.parse_youtube_poll(payload) catch { std.json.Bad { .. } => Vec.new() }
+        }
+        .Kick => {
+            match kitty_studio.chat.parse_kick_event(payload) {
+                .Some(msg) => [msg].to_vec(),
+                .None => Vec.new(),
+            }
+        }
+    }
+}
+
+fn tag_value(line: str, key: str) -> str {
+    if !line.starts_with("@") {
+        return ""
+    }
+    let pat = "${key}="
+    let at = line.find(pat) catch { NotFound => return "" }
+    let rest: str = line[at + pat.len()..]
+    let end_semi = rest.find(";") catch { NotFound => rest.len() }
+    let end_space = rest.find(" ") catch { NotFound => rest.len() }
+    let end: u64 = if end_semi < end_space { end_semi } else { end_space }
+    rest[0..end].clone()
+}
+
+fn nick_of(line: str) -> str {
+    let named = tag_value(line, "display-name")
+    if !named.is_empty() {
+        return named
+    }
+    let bang = line.find("!") catch { NotFound => return "" }
+    let prefix: str = line[0..bang]
+    let bs = std.bytes.of_str(prefix)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == 32 {
+            start = i + 1
+        }
+        i += 1
+    }
+    let nick: str = prefix[start..]
+    if nick.starts_with(":") {
+        nick[1..].clone()
+    } else {
+        nick.clone()
+    }
+}
+
+pub fn parse_twitch_irc(line: str) -> Option<kitty_studio.model.ChatMessage> {
+    if !line.contains("PRIVMSG") {
+        return .None
+    }
+    let msg_at = line.find("PRIVMSG") catch { NotFound => return .None }
+    let colon = line.find_from(" :", msg_at) catch { NotFound => return .None }
+    let text: str = line[colon + 2..].trim().clone()
+    let settings_emotes = kitty_studio.chat.detect_emotes(text)
+    .Some(kitty_studio.model.ChatMessage { platform: .Twitch, author: kitty_studio.chat.nick_of(line), text, emotes: settings_emotes })
+}
+
+// Lowercased login, or "" when it is not a valid Twitch channel name (which
+// also keeps line breaks out of the IRC stream).
+pub fn twitch_channel(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let name: str = if lower.starts_with("#") { lower[1..].clone() } else { lower }
+    if name.is_empty() || name.len() > 25 {
+        return ""
+    }
+    for b in std.bytes.of_str(name) {
+        let ok: bool = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        if !ok {
+            return ""
+        }
+    }
+    name
+}
+
+pub fn twitch_join(channel: str) -> str {
+    "CAP REQ :twitch.tv/tags\r\nNICK justinfan48213\r\nJOIN #${channel}\r\n"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct YtSnippet {
+    pub displayMessage: str = "",
+    pub publishedAt: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct YtAuthor {
+    pub displayName: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct YtItem {
+    pub snippet: YtSnippet = YtSnippet {},
+    pub authorDetails: YtAuthor = YtAuthor {},
+}
+
+@derive(std.Json, Eq, Show)
+pub struct YtPollResponse {
+    pub items: Vec<YtItem> = Vec.new(),
+}
+
+pub fn youtube_poll_url(api_key: str, live_chat_id: str, page_token: str) -> str {
+    let base = "https://www.googleapis.com/youtube/v3/liveChat/messages?part=snippet,authorDetails&liveChatId=${live_chat_id}&key=${api_key}"
+    if page_token.is_empty() {
+        base
+    } else {
+        "${base}&pageToken=${page_token}"
+    }
+}
+
+pub fn parse_youtube_poll(json: str) -> Vec<kitty_studio.model.ChatMessage> fails { std.json.Bad } {
+    let poll = std.json.decode<kitty_studio.chat.YtPollResponse>(json)?
+    let out: Vec<kitty_studio.model.ChatMessage> = Vec.new()
+    for item in poll.items {
+        let text = item.snippet.displayMessage.clone()
+        out.push(kitty_studio.model.ChatMessage { platform: .YouTube, author: item.authorDetails.displayName.clone(), emotes: kitty_studio.chat.detect_emotes(text), text })
+    }
+    out
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KickAuthor {
+    pub username: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KickData {
+    pub content: str = "",
+    pub sender: KickAuthor = KickAuthor {},
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KickEventObj {
+    pub event: str = "",
+    pub data: KickData = KickData {},
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KickEventStr {
+    pub event: str = "",
+    pub data: str = "",
+}
+
+pub fn kick_pusher_subscribe(chatroom_id: u64) -> str {
+    "{\"event\":\"pusher:subscribe\",\"data\":{\"auth\":\"\",\"channel\":\"chatrooms.${chatroom_id}.v2\"}}"
+}
+
+pub fn parse_kick_event(json: str) -> Option<kitty_studio.model.ChatMessage> {
+    let as_obj = std.json.decode<kitty_studio.chat.KickEventObj>(json) catch { std.json.Bad { .. } => return kitty_studio.chat.parse_kick_event_str(json) }
+    if as_obj.event.contains("ChatMessageEvent") {
+        let text = as_obj.data.content.clone()
+        return .Some(kitty_studio.model.ChatMessage { platform: .Kick, author: as_obj.data.sender.username.clone(), emotes: kitty_studio.chat.detect_emotes(text), text })
+    }
+    .None
+}
+
+pub fn parse_kick_event_str(json: str) -> Option<kitty_studio.model.ChatMessage> {
+    let env = std.json.decode<kitty_studio.chat.KickEventStr>(json) catch { std.json.Bad { .. } => return .None }
+    if !env.event.contains("ChatMessageEvent") {
+        return .None
+    }
+    let data = std.json.decode<kitty_studio.chat.KickData>(env.data) catch { std.json.Bad { .. } => return .None }
+    let text = data.content.clone()
+    .Some(kitty_studio.model.ChatMessage { platform: .Kick, author: data.sender.username.clone(), emotes: kitty_studio.chat.detect_emotes(text), text })
+}
+
+// Complete lines in `pending`, leaving a trailing partial line behind.
+pub fn take_lines(mut pending: Vec<u8>) -> str {
+    let end: u64 = 0
+    for i in 0..pending.len() {
+        if pending[i] == 10 {
+            end = i + 1
+        }
+    }
+    let ready = std.text.from_utf8_lossy(pending.view_of()[0..end])
+    pending = pending.slice(end, pending.len())
+    ready
+}
+
+// Reads public chat until `max_messages` arrive or `wait_ms` elapses.
+pub fn run_twitch_feed(channel: str, max_messages: u64, wait_ms: u64) -> Vec<kitty_studio.model.ChatMessage> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { std.sys.IoError, http.FetchError, std.Malformed } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), wait_ms)
+    let addrs = std.sys.SocketAddr.from_dns(http.HostLookup.resolve("irc.chat.twitch.tv")?, 6667)?
+    let addr = addrs.get_cloned(0) ?? fail http.FetchError.NoAddress { host: "irc.chat.twitch.tv" }
+    let sock = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.send(sock, std.bytes.of_str(kitty_studio.chat.twitch_join(channel)))?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let out: Vec<kitty_studio.model.ChatMessage> = Vec.new()
+    let pending: Vec<u8> = Vec.new()
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let open: bool = true
+    while open && out.len() < max_messages {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break
+        }
+        events.clear()
+        if std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))? == 0 {
+            continue
+        }
+        let chunk = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(sock, mut chunk, 65536)? == 0 {
+            open = false
+        }
+        for b in chunk.view_of() {
+            pending.push(b)
+        }
+        let ready = kitty_studio.chat.take_lines(mut pending)
+        for line in ready.lines() {
+            if line.starts_with("PING") {
+                std.sys.Net.send(sock, std.bytes.of_str("PONG :tmi.twitch.tv\r\n"))?
+            }
+        }
+        for msg in move kitty_studio.chat.ingest_payload(.Twitch, ready) {
+            if out.len() < max_messages {
+                out.push(msg)
+            }
+        }
+    }
+    out
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KickCredentials {
+    pub app_key: str = "",
+    pub cluster: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KickConnection {
+    pub provider: str = "",
+    pub credentials: KickCredentials = KickCredentials {},
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KickConnections {
+    pub connections: Vec<KickConnection> = Vec.new(),
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KickRealtime {
+    pub data: KickConnections = KickConnections {},
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct KickChatroom {
+    pub id: u64 = 0,
+}
+
+// Why a live chat could not be read, in words for the user.
+@derive(Eq, Show)
+pub struct ChatError {
+    pub message: str,
+}
+
+fn chat_error(message: str) -> ChatError {
+    ChatError { message: message.clone() }
+}
+
+// Request URLs can carry an API key, so failures name only the service.
+fn fetch(move req: http.ClientRequest, service_name: str) -> str needs { http.Client } fails { ChatError } {
+    let resp = http.Client.execute(req) catch { _ => fail chat_error("${service_name} could not be reached") }
+    if !resp.is_ok() {
+        fail chat_error("${service_name} answered HTTP ${resp.status}${google_reason(std.text.from_utf8_lossy(resp.body))}")
+    }
+    std.text.from_utf8_lossy(resp.body)
+}
+
+// ": reason" from a Google API error body, "" for any other body.
+fn google_reason(body: str) -> str {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return "" }
+    let e = v.get("error") catch { NotFound => return "" }
+    let m = e.get("message") catch { NotFound => return "" }
+    match m.as_str() {
+        .Some(text) => ": ${text}",
+        .None => "",
+    }
+}
+
+fn decode_or<T: std.Json>(text: str, service_name: str) -> T fails { ChatError } {
+    std.json.decode<T>(text) catch { std.json.Bad { .. } => fail chat_error("${service_name} sent an unexpected answer") }
+}
+
+// Kick channel slug, or "" when it cannot be one.
+pub fn kick_channel(raw: str) -> str {
+    let name = std.text.ascii_lower_str(raw.trim())
+    if name.is_empty() || name.len() > 64 {
+        return ""
+    }
+    for ch in std.bytes.of_str(name) {
+        let ok: bool = (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 || ch == 45
+        if !ok {
+            return ""
+        }
+    }
+    name
+}
+
+// Reads public Kick chat. Kick rotates its Pusher key, so it is requested on
+// every connection, as the web client does. Pusher negotiates TLS 1.2 at
+// most, which Blood lacks; the socket is plain and carries public chat only.
+pub fn run_kick_feed(channel: str, max_messages: u64, wait_ms: u64) -> Vec<kitty_studio.model.ChatMessage> needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ChatError } {
+    let room = decode_or<KickChatroom>(fetch(http.ClientRequest.get("https://kick.com/api/v2/channels/${channel}/chatroom"), "Kick")?, "Kick")?
+    let ask = "{\"client\":{\"id\":\"${client_id()?}\",\"type\":\"web\"},\"capabilities\":{\"accepted_providers\":[{\"provider\":\"pusher\"}]}}"
+    let realtime = decode_or<KickRealtime>(fetch(http.ClientRequest.post("https://web.kick.com/api/v1/realtime/connection").with_json_body(ask), "Kick")?, "Kick")?
+    let url: str = ""
+    for c in realtime.data.connections {
+        if c.provider == "pusher" && !kick_channel(c.credentials.app_key).is_empty() && !kick_channel(c.credentials.cluster).is_empty() {
+            url = "ws://ws-${c.credentials.cluster}.pusher.com:80/app/${c.credentials.app_key}?protocol=7&client=js&version=8.4.0&flash=false"
+        }
+    }
+    if url.is_empty() {
+        fail chat_error("Kick no longer offers its Pusher chat connection")
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), wait_ms)
+    let conn = http.WsConn.connect(url, [], .None, http.WsDialConfig { allow_insecure: true }) catch { _ => fail chat_error("the Kick chat socket did not open") }
+    defer conn.close(http.WsClose.normal(), 2000)
+    conn.send_text(kick_pusher_subscribe(room.id), deadline) catch { _ => fail chat_error("the Kick chat socket closed") }
+    let out: Vec<kitty_studio.model.ChatMessage> = Vec.new()
+    while out.len() < max_messages && std.sys.Clock.now() < deadline {
+        let ev = conn.next_event(deadline) catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => break,
+            _ => fail chat_error("the Kick chat socket failed")
+        }
+        match ev {
+            .None => fail chat_error("Kick closed the chat socket"),
+            .Some(.Message(.Text(text))) => {
+                if text.contains("pusher:ping") {
+                    conn.send_text("{\"event\":\"pusher:pong\",\"data\":{}}", deadline) catch { _ => fail chat_error("the Kick chat socket closed") }
+                }
+                if text.contains("\"pusher:error\"") {
+                    fail chat_error("Kick refused the chat subscription")
+                }
+                for msg in move ingest_payload(.Kick, text) {
+                    out.push(msg)
+                }
+            }
+            .Some(_) => (),
+        }
+    }
+    out
+}
+
+// Random v4 UUID; the service only needs it to be well formed.
+fn client_id() -> str needs { std.sys.Random } fails { ChatError } {
+    let raw = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail chat_error("no random source") }
+    let hex = std.enc.hex_str(raw)
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct YtLiveDetails {
+    pub activeLiveChatId: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct YtVideo {
+    pub liveStreamingDetails: YtLiveDetails = YtLiveDetails {},
+}
+
+@derive(std.Json, Eq, Show)
+pub struct YtVideos {
+    pub items: Vec<YtVideo> = Vec.new(),
+}
+
+@derive(std.Json, Eq, Show)
+pub struct YtPage {
+    pub nextPageToken: str = "",
+    pub pollingIntervalMillis: u64 = 5000,
+}
+
+// Video id from a bare id or a watch, live or youtu.be link; "" if none.
+pub fn youtube_video(raw: str) -> str {
+    let text = raw.trim()
+    let start: u64 = 0
+    for marker in ["v=", "youtu.be/", "/live/"] {
+        let at = text.find(marker) catch { NotFound => continue }
+        start = at + marker.len()
+    }
+    let id: str = ""
+    for ch in std.bytes.of_str(text[start..]) {
+        let ok: bool = (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95 || ch == 45
+        if !ok {
+            break
+        }
+        id.push_byte(ch & 127)
+    }
+    if id.len() == 11 { id } else { "" }
+}
+
+// Reads a live stream's chat through the YouTube Data API v3.
+pub fn run_youtube_feed(api_key: str, video: str, max_messages: u64, wait_ms: u64) -> Vec<kitty_studio.model.ChatMessage> needs { http.Client, std.sys.Clock } fails { ChatError } {
+    let key = std.text.replace(api_key.trim(), "&", "")
+    let videos = decode_or<YtVideos>(fetch(http.ClientRequest.get("https://www.googleapis.com/youtube/v3/videos?part=liveStreamingDetails&id=${video}&key=${key}"), "YouTube")?, "YouTube")?
+    let chat_id: str = match videos.items.get_cloned(0) {
+        .Some(v) => v.liveStreamingDetails.activeLiveChatId.clone(),
+        .None => fail chat_error("YouTube has no video ${video}"),
+    }
+    if chat_id.is_empty() {
+        fail chat_error("that video has no live chat right now")
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), wait_ms)
+    let out: Vec<kitty_studio.model.ChatMessage> = Vec.new()
+    let token: str = ""
+    loop {
+        let body = fetch(http.ClientRequest.get(youtube_poll_url(key, chat_id, token)), "YouTube")?
+        let page = decode_or<YtPage>(body, "YouTube")?
+        for msg in move ingest_payload(.YouTube, body) {
+            if out.len() < max_messages {
+                out.push(msg)
+            }
+        }
+        let pause: u64 = page.pollingIntervalMillis * 1000000
+        if out.len() >= max_messages || page.nextPageToken.is_empty() || std.sys.Clock.now() + pause >= deadline {
+            break
+        }
+        token = page.nextPageToken.clone()
+        std.sys.Clock.sleep(std.time.Duration { ns: pause.to_i64() })
+    }
+    out
+}
+
+test "twitch irc privmsg parsing with tags" {
+    let line = "@badges=moderator/1,subscriber/12;display-name=AnaBot;color=#FF0000 :anabot!anabot@anabot.tmi.twitch.tv PRIVMSG #elgato :PogChamp hello chat LUL"
+    let msg = parse_twitch_irc(line) ?? kitty_studio.model.ChatMessage { platform: .Twitch, author: "", text: "", emotes: Vec.new() }
+    assert msg.author == "AnaBot"
+    assert msg.text == "PogChamp hello chat LUL"
+    assert msg.emotes.len() == 2
+    let plain = parse_twitch_irc(":someuser!someuser@someuser.tmi.twitch.tv PRIVMSG #elgato :hi there") ?? kitty_studio.model.ChatMessage { platform: .Twitch, author: "", text: "", emotes: Vec.new() }
+    assert plain.author == "someuser" && plain.text == "hi there"
+    assert parse_twitch_irc("PING :tmi.twitch.tv").is_none()
+}
+
+test "youtube poll parsing and url" {
+    // Shape of a liveChatMessages.list reply, unknown members included.
+    let json = "{\"kind\":\"youtube#liveChatMessageListResponse\",\"pollingIntervalMillis\":5000,\"items\":[{\"id\":\"a\",\"snippet\":{\"type\":\"textMessageEvent\",\"displayMessage\":\"KEKW nice\",\"publishedAt\":\"2026-12-29T12:00:00Z\"},\"authorDetails\":{\"displayName\":\"Bob\",\"isVerified\":false}},{\"snippet\":{\"displayMessage\":\"hello\"},\"authorDetails\":{\"displayName\":\"Ana\"}}]}"
+    let msgs = parse_youtube_poll(json) catch { _ => ? }
+    assert msgs.len() == 2
+    let first = msgs.get_cloned(0) ?? kitty_studio.model.ChatMessage { platform: .YouTube, author: "", text: "", emotes: Vec.new() }
+    assert first.author == "Bob" && first.text == "KEKW nice" && first.emotes.len() == 1
+    assert youtube_poll_url("KEY", "chat1", "") == "https://www.googleapis.com/youtube/v3/liveChat/messages?part=snippet,authorDetails&liveChatId=chat1&key=KEY"
+    assert youtube_poll_url("KEY", "chat1", "tok2").ends_with("&pageToken=tok2")
+}
+
+test "kick pusher event parsing (object and string data)" {
+    let obj = "{\"event\":\"App\\\\Events\\\\ChatMessageEvent\",\"data\":{\"content\":\"Kappa welcome\",\"sender\":{\"username\":\"kickfan\"}}}"
+    let m1 = parse_kick_event(obj) ?? kitty_studio.model.ChatMessage { platform: .Kick, author: "", text: "", emotes: Vec.new() }
+    assert m1.author == "kickfan" && m1.text == "Kappa welcome"
+    let as_str = "{\"event\":\"App\\\\Events\\\\ChatMessageEvent\",\"data\":\"{\\\"content\\\":\\\"second msg\\\",\\\"sender\\\":{\\\"username\\\":\\\"fan2\\\"}}\"}"
+    let m2 = parse_kick_event(as_str) ?? kitty_studio.model.ChatMessage { platform: .Kick, author: "", text: "", emotes: Vec.new() }
+    assert m2.author == "fan2" && m2.text == "second msg"
+    assert parse_kick_event("{\"event\":\"SomethingElse\",\"data\":{}}").is_none()
+    assert kick_pusher_subscribe(123) == "{\"event\":\"pusher:subscribe\",\"data\":{\"auth\":\"\",\"channel\":\"chatrooms.123.v2\"}}"
+}
+
+test "feed append caps at 200 entries" {
+    let s = kitty_studio.model.Studio.new()
+    for i in 0..205 {
+        kitty_studio.chat.append_feed(mut s, kitty_studio.model.ChatMessage { platform: .Twitch, author: "a${i}", text: "m", emotes: Vec.new() })
+    }
+    assert s.chat_log.len() == 200
+    let first = s.chat_log.get_cloned(0) ?? kitty_studio.model.ChatMessage { platform: .Twitch, author: "", text: "", emotes: Vec.new() }
+    assert first.author == "a5"
+}
+
+test "twitch payload with several lines yields one message each" {
+    let msgs = ingest_payload(.Twitch, ":a!a@a.tmi PRIVMSG #x :one\r\nPING :tmi.twitch.tv\r\n:b!b@b.tmi PRIVMSG #x :two Kappa\r\n")
+    assert msgs.len() == 2
+    assert msgs[0].author == "a" && msgs[0].text == "one"
+    assert msgs[1].author == "b" && msgs[1].text == "two Kappa"
+}
+
+test "twitch lines split across reads and channel validation" {
+    let pending: Vec<u8> = std.bytes.of_str("first\r\nsec")
+    assert take_lines(mut pending) == "first\r\n"
+    assert pending == std.bytes.of_str("sec")
+    assert twitch_channel("#ElgatoGaming") == "elgatogaming"
+    assert twitch_channel("a\r\nQUIT") == "" && twitch_channel("") == ""
+}
+
+test "youtube links and kick names" {
+    assert youtube_video("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1") == "dQw4w9WgXcQ"
+    assert youtube_video("https://youtu.be/dQw4w9WgXcQ") == "dQw4w9WgXcQ" && youtube_video("dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert youtube_video("nope") == ""
+    assert kick_channel("AdinRoss") == "adinross" && kick_channel("a/b") == ""
+}
+
+test "youtube live chat over the API" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/youtube/v3/videos", 200, "{\"items\":[{\"liveStreamingDetails\":{\"activeLiveChatId\":\"C1\"}}]}")
+        http.ClientStubCtrl.on_get("/youtube/v3/liveChat/messages", 200, "{\"items\":[{\"snippet\":{\"displayMessage\":\"hi\"},\"authorDetails\":{\"displayName\":\"Ana\"}}]}")
+        let got = run_youtube_feed("K", "dQw4w9WgXcQ", 5, 1000)?
+        assert got.len() == 1 && got[0].author == "Ana" && got[0].text == "hi"
+    }
+}

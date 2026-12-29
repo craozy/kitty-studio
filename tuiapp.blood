@@ -1,0 +1,411 @@
+namespace kitty_studio.tuiapp
+
+// Interactive terminal UI (pkg/tui) mirroring the original's main window:
+// device sidebar, inspector for the selected device, recording bar and a
+// prompter script editor. It drives the same Studio state as the RPC server.
+
+@derive(Copy)
+pub enum Msg {
+    TogglePreview,
+    ToggleRecording,
+    Snapshot,
+    NextDevice,
+    PrevDevice,
+    NextScript,
+    EditScript,
+    Present,
+}
+
+const EDITOR_COLS: u16 = 74
+const EDITOR_ROWS: u16 = 16
+
+pub struct State {
+    pub studio: kitty_studio.model.Studio,
+    pub editor: tui.TextInputState,
+    pub editing: bool,
+    pub presenting: bool,
+    pub unsaved: bool,
+    pub confirm_quit: bool,
+    pub status: str,
+}
+
+pub fn State.new(studio: kitty_studio.model.Studio) -> State {
+    State { studio: studio.clone(), editor: tui.TextInputState.multiline(), editing: false, presenting: false, unsaved: false, confirm_quit: false, status: "" }
+}
+
+fn inspector(s: kitty_studio.model.Studio) -> str {
+    let .Some(device) = s.selected() else { return "No device selected" }
+    match device.kind {
+        .CaptureCard => kitty_studio.ui.render_capture_inspector(s),
+        .Camera => kitty_studio.ui.render_camera_inspector(s),
+        .Prompter | .VirtualPrompter => kitty_studio.ui.render_prompter(s),
+    }
+}
+
+// The script around the reading position: read lines dimmed, current one bold.
+fn present(s: kitty_studio.model.Studio, mut v: tui.View<Msg>) {
+    let lines = kitty_studio.voice.layout(s, 72)
+    let at: u64 = 0
+    for i in 0..lines.len() {
+        if lines[i].first <= s.voice.cursor && lines[i].end > lines[i].first {
+            at = i
+        }
+    }
+    let first: u64 = if at > 2 { at - 2 } else { 0 }
+    for i in first..first + 16 {
+        if i >= lines.len() {
+            v.text("")
+        } else if i == at {
+            v.text_untrusted("> ${lines[i].text}", .{ bold: true })
+        } else if i < at {
+            v.text_untrusted("  ${lines[i].text}", .{ dim: true })
+        } else {
+            v.text_untrusted("  ${lines[i].text}")
+        }
+    }
+    v.text_untrusted(kitty_studio.voice.status_label(s))
+    v.text("v Voice Sync - Space play/pause - Up/Down paragraph - Home start - Esc back", .{ dim: true })
+}
+
+fn draw(mut s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { padding: .all(1), width: .Fill }) { mut v =>
+        v.text("kitty-studio", .{ bold: true })
+        if s.editing {
+            v.text_untrusted("Editing: ${s.studio.script_name(s.studio.current_script)}${if s.unsaved { " (unsaved)" } else { "" }}")
+            tui.text_input(mut v, "script", mut s.editor, "Write the script in Markdown", tui.TextInputOptions { width: .Fixed { cells: EDITOR_COLS + 2 }, height: .Fixed { cells: EDITOR_ROWS + 2 }, border: .Single })
+            v.text_untrusted(s.status)
+            v.text("Ctrl+S save - Esc back", .{ dim: true })
+        } else if s.presenting {
+            present(s.studio, mut v)
+        } else {
+            v.row(tui.Box { gap: 2, width: .Fill }) { mut v =>
+                v.col(tui.Box { width: .Fixed { cells: 24 } }) { mut v =>
+                    v.text("Devices", .{ dim: true })
+                    for d in s.studio.devices {
+                        let mark: str = if d.id == s.studio.selected_device { "*" } else { " " }
+                        v.text_untrusted("${mark} ${d.name}")
+                    }
+                    v.text("Scripts", .{ dim: true })
+                    for sc in s.studio.scripts {
+                        let mark: str = if sc.id == s.studio.current_script { "*" } else { " " }
+                        v.text_untrusted("${mark} ${sc.name}")
+                    }
+                }
+                v.col(tui.Box { width: .Fill }) { mut v =>
+                    let details = inspector(s.studio)
+                    for line in details.lines() {
+                        v.text_untrusted(line)
+                    }
+                }
+            }
+            v.text("Recording: ${if s.studio.is_recording { "ON" } else { "off" }}", .{ bold: true })
+            v.text_untrusted(s.status)
+            v.row(tui.Box { gap: 1 }) { mut v =>
+                v.button("view", if s.studio.preview_on { "Hide" } else { "Preview" }, .TogglePreview)
+                v.button("rec", if s.studio.is_recording { "Stop" } else { "Record" }, .ToggleRecording)
+                v.button("snap", "Snapshot", .Snapshot)
+                v.button("next", "Dev +", .NextDevice)
+                v.button("prev", "Dev -", .PrevDevice)
+                v.button("script", "Script +", .NextScript)
+                v.button("edit", "Edit", .EditScript)
+                v.button("present", "Present", .Present)
+            }
+            v.text("Tab + Enter operate buttons - Ctrl+S save - q quit", .{ dim: true })
+        }
+    }
+}
+
+// Index `step` places after the one matching, wrapping around.
+fn cycle(current: u64, count: u64, forward: bool) -> u64 {
+    if count == 0 {
+        0
+    } else if forward {
+        (current + 1) % count
+    } else {
+        (current + count - 1) % count
+    }
+}
+
+fn move_device(mut s: State, forward: bool) {
+    let at: u64 = 0
+    for i in 0..s.studio.devices.len() {
+        if s.studio.devices[i].id == s.studio.selected_device {
+            at = i
+        }
+    }
+    match s.studio.devices.get_cloned(cycle(at, s.studio.devices.len(), forward)) {
+        .Some(d) => {
+            s.studio.selected_device = d.id.clone()
+        }
+        .None => ()
+    }
+}
+
+fn move_script(mut s: State) {
+    let at: u64 = 0
+    for i in 0..s.studio.scripts.len() {
+        if s.studio.scripts[i].id == s.studio.current_script {
+            at = i
+        }
+    }
+    match s.studio.scripts.get_cloned(cycle(at, s.studio.scripts.len(), true)) {
+        .Some(sc) => {
+            s.studio.current_script = sc.id.clone()
+            s.studio.scroll_line = 0
+        }
+        .None => ()
+    }
+}
+
+fn open_editor(mut s: State) {
+    for sc in s.studio.scripts {
+        if sc.id == s.studio.current_script {
+            s.editor = tui.TextInputState.multiline().with_text(kitty_studio.library.blocks_to_markdown(sc.blocks))
+            s.editor.sync_scroll(EDITOR_COLS, EDITOR_ROWS)
+            s.editing = true
+            s.status = ""
+            return ()
+        }
+    }
+    s.status = "No script to edit"
+}
+
+// Writes the editor text back into the current script's blocks.
+fn apply_editor(mut s: State) {
+    let text = s.editor.text()
+    let id = s.studio.current_script.clone()
+    for sc in mut s.studio.scripts {
+        if sc.id == id {
+            sc.blocks = kitty_studio.library.markdown_to_script(id, text).blocks
+            sc.unsaved = false
+        }
+    }
+    s.studio.scroll_line = 0
+}
+
+pub fn update(mut s: State, msg: Msg) -> tui.Action {
+    s.confirm_quit = false
+    match msg {
+        .ToggleRecording => {
+            let method: str = if s.studio.is_recording { "recording.stop" } else { "recording.start" }
+            s.status = "${method}: ${kitty_studio.rpc.handle_rpc(mut s.studio, method)}"
+        }
+        .TogglePreview => {
+            s.studio.preview_on = !s.studio.preview_on
+            s.status = ""
+        }
+        .Snapshot => {
+            s.status = "snapshot: ${kitty_studio.rpc.handle_rpc(mut s.studio, "recording.snapshot")}"
+        }
+        .NextDevice => move_device(mut s, true),
+        .PrevDevice => move_device(mut s, false),
+        .NextScript => move_script(mut s),
+        .EditScript => open_editor(mut s),
+        .Present => {
+            s.presenting = true
+            s.status = ""
+        }
+    }
+    .Redraw
+}
+
+// Ctrl+S, handled by run() because saving needs the file system.
+fn is_save(ev: terminal.Event) -> bool {
+    tui.matches_chord(tui.chord('s', terminal.MOD_CTRL), ev)
+}
+
+pub fn on_event(mut s: State, ev: terminal.Event, input: [u8]) -> tui.Action {
+    if s.editing {
+        match ev {
+            .Key { code, mods, kind, .. } => {
+                match s.editor.handle_key(tui.KeyEvent { code, mods, kind }) {
+                    .Cancel => {
+                        apply_editor(mut s)
+                        s.editing = false
+                        s.status = if s.unsaved { "Script changed: Ctrl+S to save" } else { "" }
+                    }
+                    .Changed => {
+                        s.unsaved = true
+                        s.status = ""
+                    }
+                    .Submit | .None => (),
+                }
+            }
+            .Paste { span } => {
+                let from: u64 = span.off.to_u64()
+                let pasted = std.text.from_utf8_lossy(input[from..from + span.len.to_u64()])
+                if s.editor.paste(pasted) {
+                    s.unsaved = true
+                }
+            }
+            _ => return .None,
+        }
+        s.editor.sync_scroll(EDITOR_COLS, EDITOR_ROWS)
+        return .Redraw
+    }
+    if s.presenting {
+        return present_key(mut s, ev)
+    }
+    if tui.matches_chord(tui.chord('q', 0), ev) {
+        if s.unsaved && !s.confirm_quit {
+            s.confirm_quit = true
+            s.status = "Unsaved changes: Ctrl+S saves, q again discards them"
+            return .Redraw
+        }
+        return .Quit
+    }
+    .None
+}
+
+fn present_key(mut s: State, ev: terminal.Event) -> tui.Action {
+    let .Key { code, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE {
+        return .None
+    }
+    if code == 'v' {
+        s.studio.toggle_voice_sync()
+    } else if code == ' ' {
+        s.studio.script_playing = !s.studio.script_playing
+    } else if code == terminal.KEY_DOWN {
+        s.studio.jump_to_next_paragraph()
+    } else if code == terminal.KEY_UP {
+        s.studio.jump_to_previous_paragraph()
+    } else if code == terminal.KEY_HOME {
+        s.studio.jump_to_start()
+        s.studio.voice.cursor = 0
+    } else if code == terminal.KEY_ESCAPE || code == 'q' {
+        // Leaving also turns the microphone off, on the next tick.
+        s.studio.script_playing = false
+        s.presenting = false
+    } else {
+        return .None
+    }
+    kitty_studio.voice.follow_jumps(mut s.studio, kitty_studio.voice.script_words(s.studio))
+    .Redraw
+}
+
+pub fn save(mut s: State, dir: str) needs { std.sys.Fs } {
+    if s.editing {
+        apply_editor(mut s)
+    }
+    try {
+        kitty_studio.library.save_library(s.studio, dir)?
+        s.unsaved = false
+        s.confirm_quit = false
+        s.status = "Saved to ${dir}"
+    } catch { std.sys.IoError { .. } => { s.status = "Could not save to ${dir}" } }
+}
+
+// Carries out what a button changed and reports a failure in the status line.
+fn act(mut s: State, msg: Msg) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let ended = kitty_studio.host.refresh(mut s.studio)
+    s.studio.now_stamp = kitty_studio.server.local_stamp()
+    let before = s.studio.clone()
+    let action = update(mut s, msg)
+    let why = kitty_studio.host.apply(before, mut s.studio)
+    if !why.is_empty() {
+        s.status = why
+    } else if !ended.is_empty() {
+        s.status = "Recording ended: ${ended}"
+    } else if s.studio.last_item != before.last_item {
+        s.status = "Saved ${s.studio.last_item}"
+    }
+    action
+}
+
+pub fn run(s: kitty_studio.model.Studio, dir: str, preview: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let config = tui.RunConfig { title: "kitty-studio", tick_ms: 100 }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let state = State.new(s)
+    if preview {
+        act(mut state, .TogglePreview)
+    }
+    let status = tui.run(
+        mut rt, mut state, config, wake, inbox,
+        { mut st, mut v =>
+            kitty_studio.voice.tick(mut st.studio)
+            kitty_studio.host.watch_preview(mut st.studio)
+            draw(mut st, mut v)
+        },
+        { mut st, move msg =>
+            act(mut st, msg)
+        },
+        { mut st, ev, input =>
+            if is_save(ev) {
+                save(mut st, dir)
+                tui.Action.Redraw
+            } else {
+                on_event(mut st, ev, input)
+            }
+        },
+    )
+    state.studio.script_playing = false
+    kitty_studio.voice.tick(mut state.studio)
+    if state.studio.preview_on {
+        act(mut state, .TogglePreview)
+    }
+    if state.studio.is_recording {
+        // Leaving the app ends its recording, like closing the original.
+        act(mut state, .ToggleRecording)
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "tui draws the selected device and drives the studio" {
+    let state = State.new(kitty_studio.ui.demo_studio()?)
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("* Game Capture 4K X") && app.contains("Inspector - Capture card")
+    assert app.contains("Preview") && app.contains("Present") && app.contains("q quit")
+    update(mut state, .NextDevice)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("* Facecam 4K") && app.contains("Inspector - Camera")
+    update(mut state, .PrevDevice)
+    update(mut state, .PrevDevice)
+    assert state.studio.selected_device == "virtual-prompter"
+    update(mut state, .ToggleRecording)
+    assert state.studio.is_recording
+    update(mut state, .ToggleRecording)
+    assert !state.studio.is_recording
+}
+
+test "tui edits a script, saves it and guards unsaved changes" {
+    provide { std.sys.MemFs } {
+        let state = State.new(kitty_studio.ui.demo_studio()?)
+        update(mut state, .NextScript)
+        assert state.studio.current_script == "beta-notes"
+        update(mut state, .EditScript)
+        assert state.editing
+        on_event(mut state, .Key { code: '!', mods: 0, kind: terminal.KEY_PRESS }, [])
+        on_event(mut state, .Key { code: 'q', mods: 0, kind: terminal.KEY_PRESS }, [])
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw(mut state, mut v) }
+        assert app.contains("going live.!q") && app.contains("(unsaved)")
+        on_event(mut state, .Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }, [])
+        assert !state.editing && state.unsaved
+        let quit: terminal.Event = .Key { code: 'q', mods: 0, kind: terminal.KEY_PRESS }
+        assert on_event(mut state, quit, []) == tui.Action.Redraw
+        save(mut state, "lib")
+        assert !state.unsaved && std.sys.Fs.read_text("lib/beta-notes.md")?.contains("going live.!q")
+        assert on_event(mut state, quit, []) == tui.Action.Quit
+    }
+}
+
+test "tui presents the script and follows the position" {
+    let state = State.new(kitty_studio.ui.demo_studio()?)
+    update(mut state, .Present)
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("> Welcome to the stream") && app.contains("Paused")
+    on_event(mut state, .Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS }, [])
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("> Good evening everyone")
+    on_event(mut state, .Key { code: 'v', mods: 0, kind: terminal.KEY_PRESS }, [])
+    assert state.studio.script_playing && state.studio.scroll.mode == .VoiceSync
+    on_event(mut state, .Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }, [])
+    assert !state.studio.script_playing && !state.presenting
+}

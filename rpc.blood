@@ -1,0 +1,748 @@
+namespace kitty_studio.rpc
+
+// Control surface reconstructed from the original's integrations:
+// - ElgatoJSONRPCWebsocketServer types: JsonRpcRequest { jsonrpc, method,
+//   params }, JsonRpcResponse, JsonRpcNotification, JsonRpcError.
+// - WebSocketDeviceAPI: getSupportedProperties / getSupportedActions,
+//   getProperty / setProperty.
+// - Stream Deck actions observed in the binary: takeSnapshot,
+//   triggerAutofocus, jumpToStart, jumpByLines, glideByLines,
+//   jumpToNextParagraph, jumpToPreviousParagraph, toggleVoiceSync,
+//   startRecording/stopRecording... mapped to dotted method names here.
+// - Stream Deck properties observed in en.lproj (streamDeck.property.*).
+
+fn bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn json_escape(s: str) -> str {
+    // The encoder also escapes control characters; drop its outer quotes.
+    let quoted = std.json.encode(s)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+fn error_name(e: kitty_studio.model.StudioError) -> str {
+    match e {
+        .NoDevice => "no_device",
+        .DuplicateDevice => "duplicate_device",
+        .NoSuchScript => "no_such_script",
+        .NoSuchPreset => "no_such_preset",
+        .AlreadyRecording => "already_recording",
+        .NotRecording => "not_recording",
+        .StorageFull => "storage_full",
+        .InvalidFilenamePrefix => "invalid_filename_prefix",
+        .DuplicateShortcut => "duplicate_shortcut",
+        .ShortcutConflict(_) => "shortcut_conflict",
+        .InvalidValue => "invalid_value",
+    }
+}
+
+pub fn error_json(e: kitty_studio.model.StudioError) -> str {
+    "{\"error\":\"${error_name(e)}\"}"
+}
+
+fn theme_str(t: kitty_studio.model.Theme) -> str {
+    match t {
+        .Dark => "dark",
+        .Light => "light",
+        .System => "system",
+    }
+}
+
+pub fn voice_status_str(v: kitty_studio.model.VoiceStatus) -> str {
+    match v {
+        .PermissionRequired => "permissionRequired",
+        .SetupRequired => "setupRequired",
+        .Ready => "ready",
+        .Error => "error",
+        .NotLoaded => "notLoaded",
+        .Loading => "loading",
+    }
+}
+
+fn platform_str(p: kitty_studio.model.ChatPlatform) -> str {
+    match p {
+        .Twitch => "twitch",
+        .YouTube => "youtube",
+        .Kick => "kick",
+    }
+}
+
+pub fn state_json(s: kitty_studio.model.Studio) -> str {
+    let script_name = kitty_studio.model.Studio.script_name(s, s.current_script)
+    let hud_mode: str = if s.hud_visible { "default" } else { "off" }
+    let voice_sync: str = match s.scroll.mode {
+        .Constant => "false",
+        .VoiceSync => "true",
+    }
+    "{\"isRecording\":${bool_str(s.is_recording)},\"isRecordingAllowed\":${bool_str(s.free_mb >= 300)},\"previewVolume\":${s.preview_volume},\"previewIsMuted\":${bool_str(s.preview_muted)},\"previewIsFullscreen\":${bool_str(s.preview_fullscreen)},\"hudMode\":\"${hud_mode}\",\"scriptName\":\"${json_escape(script_name)}\",\"isScriptPlaying\":${bool_str(s.script_playing)},\"prompterModeIndex\":${prompter_mode_index(s.prompter_mode)},\"selectedDevice\":\"${json_escape(s.selected_device)}\",\"scrollLine\":${s.scroll_line},\"voiceSync\":${voice_sync},\"voiceSyncStatus\":\"${voice_status_str(s.voice.status)}\",\"scriptWord\":${s.voice.cursor},\"theme\":\"${theme_str(s.theme)}\"}"
+}
+
+pub fn prompter_mode_index(mode: kitty_studio.model.PrompterMode) -> u64 {
+    match mode {
+        .Script => 0,
+        .Chat => 1,
+        .Display => 2,
+    }
+}
+
+// Typed access to request params. `.None` means absent or of another type, so
+// callers can answer invalid params instead of silently applying a default.
+
+fn param_str(params: std.json.Value, key: str) -> str {
+    match params.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn param_i64(params: std.json.Value, key: str) -> Option<i64> {
+    match params.get_view(key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+fn param_bool(params: std.json.Value, key: str) -> Option<bool> {
+    match params.get_view(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+fn clamp_volume(v: i64) -> u64 {
+    kitty_studio.model.clamp_i64(v, 0, 100).to_u64()
+}
+
+pub fn handle_rpc(mut s: kitty_studio.model.Studio, method: str) -> str {
+    kitty_studio.rpc.handle_rpc_params(mut s, method, "{}")
+}
+
+pub fn handle_rpc_params(mut s: kitty_studio.model.Studio, method: str, params: str) -> str {
+    let parsed = std.json.Value.parse(params) catch { std.json.Bad { .. } => return error_json(.InvalidValue) }
+    kitty_studio.rpc.dispatch(mut s, method, parsed)
+}
+
+fn property_json(s: kitty_studio.model.Studio, property: str) -> str {
+    let state = std.json.Value.parse(state_json(s)) catch { std.json.Bad { .. } => return error_json(.InvalidValue) }
+    match state.get_view(property) {
+        .Some(v) => "{\"property\":\"${json_escape(property)}\",\"value\":${v.encode()}}",
+        .None => error_json(.InvalidValue),
+    }
+}
+
+fn dispatch(mut s: kitty_studio.model.Studio, method: str, params: std.json.Value) -> str {
+    match method {
+        "studio.state" => kitty_studio.rpc.state_json(s),
+        "device.getSupportedProperties" => "[\"isRecording\",\"isRecordingAllowed\",\"previewVolume\",\"previewIsMuted\",\"previewIsFullscreen\",\"hudMode\",\"scriptName\",\"isScriptPlaying\",\"prompterModeIndex\",\"selectedDevice\",\"scrollLine\",\"voiceSync\",\"theme\"]",
+        "device.getSupportedActions" => "[\"recording.start\",\"recording.stop\",\"recording.snapshot\",\"camera.triggerAutofocus\",\"camera.applyFramingPreset\",\"camera.saveFramingPreset\",\"camera.setFraming\",\"camera.applyFocusPreset\",\"capture.setEdidMode\",\"capture.setColorRange\",\"capture.setHDRTonemapping\",\"capture.setUSB10gMode\",\"capture.setAudioInput\",\"prompter.jumpToStart\",\"prompter.jumpByLines\",\"prompter.glideByLines\",\"prompter.jumpToNextParagraph\",\"prompter.jumpToPreviousParagraph\",\"prompter.toggleVoiceSync\",\"preview.toggleFullscreen\",\"preview.setMuted\"]",
+        "device.getProperty" => property_json(s, param_str(params, "property")),
+        "device.setProperty" => {
+            let property = param_str(params, "property")
+            if property == "previewVolume" {
+                let .Some(volume) = param_i64(params, "value") else { return error_json(.InvalidValue) }
+                s.preview_volume = clamp_volume(volume)
+                "{\"ok\":true}"
+            } else if property == "previewIsMuted" {
+                let .Some(muted) = param_bool(params, "value") else { return error_json(.InvalidValue) }
+                s.preview_muted = muted
+                "{\"ok\":true}"
+            } else if property == "hudMode" {
+                match param_str(params, "value") {
+                    "off" => {
+                        s.hud_visible = false
+                        "{\"ok\":true}"
+                    }
+                    "default" => {
+                        s.hud_visible = true
+                        "{\"ok\":true}"
+                    }
+                    _ => error_json(.InvalidValue),
+                }
+            } else {
+                error_json(.InvalidValue)
+            }
+        }
+        "recording.start" => {
+            let counter = s.file_counter
+            let stamp = s.now_stamp.clone()
+            let file = s.start_recording(s.free_mb, counter, stamp) catch { e => return error_json(e) }
+            s.active = kitty_studio.model.ActiveRecording { file: file.clone() }
+            s.file_counter = counter + 1
+            "{\"ok\":true,\"file\":\"${json_escape(file)}\"}"
+        }
+        "recording.stop" => {
+            try { s.stop_recording()? } catch { e => return error_json(e) }
+            "{\"ok\":true}"
+        }
+        "recording.snapshot" => {
+            let file = s.snapshot_filename(s.file_counter, s.now_stamp) catch { e => return error_json(e) }
+            s.pending_snapshot = file.clone()
+            s.file_counter += 1
+            "{\"ok\":true,\"file\":\"${json_escape(file)}\"}"
+        }
+        "recording.getInformation" => "{\"isRecording\":${bool_str(s.is_recording)},\"durationSeconds\":${s.active.seconds},\"fileSizeMb\":${s.active.bytes / 1048576}}",
+        "camera.triggerAutofocus" => {
+            s.trigger_autofocus()
+            "{\"ok\":true}"
+        }
+        "camera.applyFramingPreset" => {
+            let name = param_str(params, "name")
+            try {
+                s.apply_framing_preset(name)?
+                "{\"ok\":true}"
+            } catch { e => error_json(e) }
+        }
+        "camera.saveFramingPreset" => {
+            let name = param_str(params, "name")
+            if name.is_empty() {
+                return error_json(.InvalidValue)
+            }
+            s.framing_presets = s.framing_presets.filter({ p => p.name != name })
+            s.add_framing_preset(name)
+            "{\"ok\":true}"
+        }
+        "camera.setFraming" => {
+            let zoom = param_i64(params, "zoom") ?? s.camera.zoom
+            let pan = param_i64(params, "pan") ?? s.camera.pan
+            let tilt = param_i64(params, "tilt") ?? s.camera.tilt
+            s.camera.zoom = kitty_studio.model.clamp_i64(zoom, 100, 400)
+            s.camera.pan = kitty_studio.model.clamp_i64(pan, -1440, 1440)
+            s.camera.tilt = kitty_studio.model.clamp_i64(tilt, -810, 810)
+            "{\"ok\":true}"
+        }
+        "camera.setPicture" => {
+            let .Some(value) = param_i64(params, "value") else { return error_json(.InvalidValue) }
+            match param_str(params, "name") {
+                "brightness" => { s.camera.brightness = value }
+                "contrast" => { s.camera.contrast = value }
+                "saturation" => { s.camera.saturation = value }
+                "sharpness" => { s.camera.sharpness = value }
+                _ => return error_json(.InvalidValue),
+            }
+            "{\"ok\":true}"
+        }
+        "camera.setLock" => {
+            let .Some(locked) = param_bool(params, "locked") else { return error_json(.InvalidValue) }
+            match param_str(params, "name") {
+                "exposure" => { s.camera.exposure_locked = locked }
+                "whiteBalance" => { s.camera.auto_white_balance = !locked }
+                _ => return error_json(.InvalidValue),
+            }
+            "{\"ok\":true}"
+        }
+        "gui.state" => kitty_studio.gui.state(mut s),
+        "settings.setMicrophone" => {
+            // One choice for recordings and Voice Sync. "" is a silent
+            // recording; Voice Sync then listens to the default microphone.
+            let id = param_str(params, "id")
+            let known: bool = id.is_empty() || id == "default"
+            for m in s.microphones {
+                if m.id == id {
+                    known = true
+                }
+            }
+            if !known {
+                return error_json(.InvalidValue)
+            }
+            s.recording.audio_source = id.clone()
+            let voice: str = if id == "default" { "" } else { id }
+            if voice != s.voice.source {
+                s.voice.source = voice
+                // Makes a running listener start over with the new one.
+                s.voice.listening_to = ""
+            }
+            "{\"ok\":true}"
+        }
+        "background.set" => {
+            // Any of effect, strength and image (a picture file).
+            let next = s.background.clone()
+            match param_str(params, "effect") {
+                "" => (),
+                "none" => { next.effect = .None }
+                "blur" => { next.effect = .Blur }
+                "image" => { next.effect = .Image }
+                _ => return error_json(.InvalidValue),
+            }
+            if param_i64(params, "strength") is .Some(v) {
+                next.strength = kitty_studio.model.clamp_i64(v, 0, 100)
+            }
+            let image = param_str(params, "image")
+            // The control file is line based, and only full paths are clear.
+            if image.contains("\n") || (!image.is_empty() && !image.starts_with("/")) {
+                return error_json(.InvalidValue)
+            }
+            if !image.is_empty() {
+                next.original = image
+            }
+            s.background = next
+            "{\"ok\":true}"
+        }
+        "gui.selectDevice" => {
+            s.select_device(param_str(params, "id")) catch { e => return error_json(e) }
+            "{\"ok\":true}"
+        }
+        "scripts.text" => {
+            let id = param_str(params, "id")
+            for sc in s.scripts {
+                if sc.id == id {
+                    return "{\"name\":\"${json_escape(sc.name)}\",\"text\":\"${json_escape(kitty_studio.library.blocks_to_markdown(sc.blocks))}\"}"
+                }
+            }
+            error_json(.NoSuchScript)
+        }
+        "scripts.save" => kitty_studio.gui.save_script(mut s, param_str(params, "id"), param_str(params, "name"), param_str(params, "text")),
+        "prompter.setPlaying" => {
+            let .Some(playing) = param_bool(params, "playing") else { return error_json(.InvalidValue) }
+            s.script_playing = playing
+            "{\"ok\":true}"
+        }
+        "prompter.jumpTo" => {
+            let .Some(block) = param_i64(params, "block") else { return error_json(.InvalidValue) }
+            s.jump_to_start()
+            let line = s.jump_by_lines(block)
+            "{\"ok\":true,\"scrollLine\":${line}}"
+        }
+        "camera.applyFocusPreset" => {
+            let name = param_str(params, "name")
+            try {
+                s.apply_focus_preset(name)?
+                "{\"ok\":true}"
+            } catch { e => error_json(e) }
+        }
+        "capture.setEdidMode" => {
+            match param_str(params, "mode") {
+                "merged" => {
+                    s.capture.edid_mode = .Merged
+                    "{\"ok\":true}"
+                }
+                "display" => {
+                    s.capture.edid_mode = .Display
+                    "{\"ok\":true}"
+                }
+                "internal" => {
+                    s.capture.edid_mode = .Internal
+                    "{\"ok\":true}"
+                }
+                _ => error_json(.InvalidValue),
+            }
+        }
+        "capture.setColorRange" => {
+            match param_str(params, "range") {
+                "auto" => {
+                    s.capture.color_range = .Auto
+                    "{\"ok\":true}"
+                }
+                "expand" => {
+                    s.capture.color_range = .Expand
+                    "{\"ok\":true}"
+                }
+                "shrink" => {
+                    s.capture.color_range = .Shrink
+                    "{\"ok\":true}"
+                }
+                _ => error_json(.InvalidValue),
+            }
+        }
+        "capture.setHDRTonemapping" => {
+            let .Some(enabled) = param_bool(params, "enabled") else { return error_json(.InvalidValue) }
+            s.capture.hdr_tonemapping = enabled
+            "{\"ok\":true}"
+        }
+        "capture.setUSB10gMode" => {
+            let .Some(enabled) = param_bool(params, "enabled") else { return error_json(.InvalidValue) }
+            s.capture.usb10g_mode = enabled
+            "{\"ok\":true}"
+        }
+        "capture.setAudioInput" => {
+            match param_str(params, "source") {
+                "hdmi" => {
+                    s.capture.audio_input = .Hdmi
+                    "{\"ok\":true}"
+                }
+                "analog" => {
+                    s.capture.audio_input = .Analog
+                    "{\"ok\":true}"
+                }
+                "none" => {
+                    s.capture.audio_input = .None
+                    "{\"ok\":true}"
+                }
+                _ => error_json(.InvalidValue),
+            }
+        }
+        "prompter.mode.script" => {
+            s.set_prompter_mode(.Script)
+            "{\"ok\":true,\"mode\":\"script\"}"
+        }
+        "prompter.mode.chat" => {
+            s.set_prompter_mode(.Chat)
+            "{\"ok\":true,\"mode\":\"chat\"}"
+        }
+        "prompter.mode.display" => {
+            s.set_prompter_mode(.Display)
+            "{\"ok\":true,\"mode\":\"display\"}"
+        }
+        "prompter.setMode" => {
+            match param_str(params, "mode") {
+                "script" => {
+                    s.set_prompter_mode(.Script)
+                    "{\"ok\":true,\"mode\":\"script\"}"
+                }
+                "chat" => {
+                    s.set_prompter_mode(.Chat)
+                    "{\"ok\":true,\"mode\":\"chat\"}"
+                }
+                "display" => {
+                    s.set_prompter_mode(.Display)
+                    "{\"ok\":true,\"mode\":\"display\"}"
+                }
+                _ => error_json(.InvalidValue),
+            }
+        }
+        "prompter.jumpToStart" => {
+            s.jump_to_start()
+            "{\"ok\":true,\"scrollLine\":${s.scroll_line}}"
+        }
+        "prompter.jumpByLines" => {
+            let .Some(lines) = param_i64(params, "lines") else { return error_json(.InvalidValue) }
+            let line = s.jump_by_lines(lines)
+            "{\"ok\":true,\"scrollLine\":${line}}"
+        }
+        "prompter.glideByLines" => {
+            let .Some(raw) = param_i64(params, "lines") else { return error_json(.InvalidValue) }
+            let line = s.glide_by_lines(if raw < 0 { 0 } else { raw.to_u64() })
+            "{\"ok\":true,\"scrollLine\":${line}}"
+        }
+        "prompter.jumpToNextParagraph" => {
+            let line = s.jump_to_next_paragraph()
+            "{\"ok\":true,\"scrollLine\":${line}}"
+        }
+        "prompter.jumpToPreviousParagraph" => {
+            let line = s.jump_to_previous_paragraph()
+            "{\"ok\":true,\"scrollLine\":${line}}"
+        }
+        "prompter.toggleVoiceSync" => {
+            let on = s.toggle_voice_sync()
+            "{\"ok\":true,\"voiceSync\":${bool_str(on)}}"
+        }
+        "preview.setMuted" => {
+            let .Some(muted) = param_bool(params, "muted") else { return error_json(.InvalidValue) }
+            s.preview_muted = muted
+            "{\"ok\":true}"
+        }
+        "preview.toggleFullscreen" => {
+            s.preview_fullscreen = !s.preview_fullscreen
+            "{\"ok\":true,\"isFullscreen\":${bool_str(s.preview_fullscreen)}}"
+        }
+        "settings.setTheme" => {
+            match param_str(params, "theme") {
+                "dark" => {
+                    s.theme = .Dark
+                    "{\"ok\":true}"
+                }
+                "light" => {
+                    s.theme = .Light
+                    "{\"ok\":true}"
+                }
+                "system" => {
+                    s.theme = .System
+                    "{\"ok\":true}"
+                }
+                _ => error_json(.InvalidValue),
+            }
+        }
+        "settings.setVideoCodec" => {
+            match param_str(params, "codec") {
+                "h264" => {
+                    s.recording.codec = .H264
+                    "{\"ok\":true}"
+                }
+                "hevc" => {
+                    s.recording.codec = .HEVC
+                    "{\"ok\":true}"
+                }
+                _ => error_json(.InvalidValue),
+            }
+        }
+        "settings.setVideoQuality" => {
+            match param_str(params, "quality") {
+                "low" => {
+                    s.recording.quality = .Low
+                    "{\"ok\":true}"
+                }
+                "standard" => {
+                    s.recording.quality = .Standard
+                    "{\"ok\":true}"
+                }
+                "high" => {
+                    s.recording.quality = .High
+                    "{\"ok\":true}"
+                }
+                "maximum" => {
+                    s.recording.quality = .Maximum
+                    "{\"ok\":true}"
+                }
+                _ => error_json(.InvalidValue),
+            }
+        }
+        "settings.setMaxResolution" => {
+            match param_str(params, "resolution") {
+                "720p" => {
+                    s.recording.max_resolution = .P720
+                    "{\"ok\":true}"
+                }
+                "1080p" => {
+                    s.recording.max_resolution = .P1080
+                    "{\"ok\":true}"
+                }
+                "1440p" => {
+                    s.recording.max_resolution = .P1440
+                    "{\"ok\":true}"
+                }
+                "2160p" => {
+                    s.recording.max_resolution = .P2160
+                    "{\"ok\":true}"
+                }
+                _ => error_json(.InvalidValue),
+            }
+        }
+        "settings.setMaxFramerate" => {
+            let fps = param_i64(params, "fps") ?? 0
+            if fps < 1 || fps > 240 {
+                error_json(.InvalidValue)
+            } else {
+                s.recording.max_fps = fps.to_u64()
+                "{\"ok\":true}"
+            }
+        }
+        "settings.setFilenamePrefix" => {
+            let prefix = param_str(params, "prefix")
+            let checked = kitty_studio.model.recording_filename(prefix, .Counter, 1, "x") catch { e => return error_json(e) }
+            if checked.is_empty() {
+                error_json(.InvalidValue)
+            } else {
+                s.recording.filename_prefix = prefix.clone()
+                "{\"ok\":true}"
+            }
+        }
+        "settings.setFilenameScheme" => {
+            match param_str(params, "scheme") {
+                "datetime" => {
+                    s.recording.filename_scheme = .DateTime
+                    "{\"ok\":true}"
+                }
+                "counter" => {
+                    s.recording.filename_scheme = .Counter
+                    "{\"ok\":true}"
+                }
+                _ => error_json(.InvalidValue),
+            }
+        }
+        "chat.getFeed" => {
+            let out: str = "["
+            let first: bool = true
+            for m in s.chat_log {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                out.push("{\"platform\":\"${platform_str(m.platform)}\",\"author\":\"${json_escape(m.author)}\",\"text\":\"${json_escape(m.text)}\"}")
+            }
+            out.push("]")
+            out
+        }
+        "chat.clearFeed" => {
+            s.chat_log = Vec.new()
+            "{\"ok\":true}"
+        }
+        "scripts.list" => {
+            let out: str = "["
+            let first: bool = true
+            for sc in s.scripts {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                out.push("\"")
+                out.push(json_escape(sc.name))
+                out.push("\"")
+            }
+            out.push("]")
+            out
+        }
+        "scripts.open" => {
+            let id: str = param_str(params, "id").clone()
+            let found: bool = false
+            for sc in s.scripts {
+                if sc.id == id {
+                    found = true
+                }
+            }
+            if found {
+                s.current_script = id.clone()
+                s.scroll_line = 0
+                "{\"ok\":true,\"script\":\"${json_escape(id)}\"}"
+            } else {
+                error_json(.NoSuchScript)
+            }
+        }
+        _ => "{\"error\":\"method_not_found\",\"method\":\"${json_escape(method)}\"}",
+    }
+}
+
+pub fn envelope_error(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":\"${message}\"}}"
+}
+
+// JSON-RPC 2.0 envelope handling over the method dispatcher above. `.None`
+// means nothing to send: a request without `id` is a notification.
+pub fn handle_jsonrpc(mut s: kitty_studio.model.Studio, text: str) -> Option<str> {
+    let request = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Some(envelope_error("null", -32700, "parse_error")) }
+    let method = param_str(request, "method")
+    let id_text: str = "null"
+    let has_id: bool = false
+    match request.get_view("id") {
+        .Some(id) => {
+            if !(id.is_str() || id.is_number() || id.is_null()) {
+                return .Some(envelope_error("null", -32600, "invalid_request"))
+            }
+            id_text = id.encode()
+            has_id = true
+        }
+        .None => ()
+    }
+    if method.is_empty() {
+        return .Some(envelope_error(id_text, -32600, "invalid_request"))
+    }
+    let params = request.get("params") catch { NotFound => std.json.Value.Null }
+    let result = kitty_studio.rpc.dispatch(mut s, method, params)
+    if !has_id {
+        return .None
+    }
+    if result.starts_with("{\"error\":\"") {
+        let failure = std.json.Value.parse(result) catch { std.json.Bad { .. } => std.json.Value.Null }
+        let name = param_str(failure, "error")
+        let code: i64 = match name {
+            "method_not_found" => -32601,
+            "invalid_value" => -32602,
+            _ => -32000,
+        }
+        return .Some(envelope_error(id_text, code, name))
+    }
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":${id_text},\"result\":${result}}")
+}
+
+test "rpc state and recording lifecycle" {
+    let s = kitty_studio.model.Studio.new()
+    let before = kitty_studio.rpc.handle_rpc(mut s, "studio.state")
+    assert before.contains("\"isRecording\":false")
+    let started = kitty_studio.rpc.handle_rpc(mut s, "recording.start")
+    assert started.contains("\"ok\":true") && s.is_recording
+    let again = kitty_studio.rpc.handle_rpc(mut s, "recording.start")
+    assert again == "{\"error\":\"already_recording\"}"
+    let stopped = kitty_studio.rpc.handle_rpc(mut s, "recording.stop")
+    assert stopped == "{\"ok\":true}" && !s.is_recording
+    let unknown = kitty_studio.rpc.handle_rpc(mut s, "nope.method")
+    assert unknown.contains("method_not_found")
+}
+
+test "rpc prompter modes and script list" {
+    let s = kitty_studio.model.Studio.new()
+    s.add_script(kitty_studio.model.PrompterScript { id: "s1", name: "Demo \"quoted\"", blocks: Vec.new(), favorite: false, created_at: 1, modified_at: 2, folder: "Scripts", unsaved: false })
+    let list = kitty_studio.rpc.handle_rpc(mut s, "scripts.list")
+    assert list == "[\"Demo \\\"quoted\\\"\"]"
+    let mode = kitty_studio.rpc.handle_rpc(mut s, "prompter.mode.chat")
+    assert mode == "{\"ok\":true,\"mode\":\"chat\"}" && s.prompter_mode == .Chat
+}
+
+test "rpc params: properties, capture and settings" {
+    let s = kitty_studio.model.Studio.new()
+    let vol = kitty_studio.rpc.handle_rpc_params(mut s, "device.setProperty", "{\"property\":\"previewVolume\",\"value\":42}")
+    assert vol == "{\"ok\":true}" && s.preview_volume == 42
+    let vol_clamped = kitty_studio.rpc.handle_rpc_params(mut s, "device.setProperty", "{\"property\":\"previewVolume\",\"value\":900}")
+    assert vol_clamped == "{\"ok\":true}" && s.preview_volume == 100
+    let edid = kitty_studio.rpc.handle_rpc_params(mut s, "capture.setEdidMode", "{\"mode\":\"internal\"}")
+    assert edid == "{\"ok\":true}" && s.capture.edid_mode == .Internal
+    let bad = kitty_studio.rpc.handle_rpc_params(mut s, "capture.setEdidMode", "{\"mode\":\"bogus\"}")
+    assert bad == "{\"error\":\"invalid_value\"}" && s.capture.edid_mode == .Internal
+    let codec = kitty_studio.rpc.handle_rpc_params(mut s, "settings.setVideoCodec", "{\"codec\":\"hevc\"}")
+    assert codec == "{\"ok\":true}" && s.recording.codec == .HEVC
+    let fps = kitty_studio.rpc.handle_rpc_params(mut s, "settings.setMaxFramerate", "{\"fps\":120}")
+    assert fps == "{\"ok\":true}" && s.recording.max_fps == 120
+    let bad_prefix = kitty_studio.rpc.handle_rpc_params(mut s, "settings.setFilenamePrefix", "{\"prefix\":\"a/b\"}")
+    assert bad_prefix == "{\"error\":\"invalid_filename_prefix\"}"
+}
+
+test "rpc prompter jumps, voice sync and presets" {
+    let s = kitty_studio.model.Studio.new()
+    s.add_script(kitty_studio.model.PrompterScript { id: "s1", name: "Demo", blocks: [kitty_studio.model.ScriptBlock.new(.Paragraph, "one"), kitty_studio.model.ScriptBlock.new(.Paragraph, "two"), kitty_studio.model.ScriptBlock.new(.Paragraph, "three")].to_vec(), favorite: false, created_at: 1, modified_at: 2, folder: "Scripts", unsaved: false })
+    let next = kitty_studio.rpc.handle_rpc(mut s, "prompter.jumpToNextParagraph")
+    assert next.contains("\"scrollLine\":1")
+    let jumped = kitty_studio.rpc.handle_rpc_params(mut s, "prompter.jumpByLines", "{\"lines\":99}")
+    assert jumped.contains("\"scrollLine\":2")
+    let back = kitty_studio.rpc.handle_rpc(mut s, "prompter.jumpToStart")
+    assert back.contains("\"scrollLine\":0")
+    let vs = kitty_studio.rpc.handle_rpc(mut s, "prompter.toggleVoiceSync")
+    assert vs == "{\"ok\":true,\"voiceSync\":true}" && s.scroll.mode == .VoiceSync
+    let missing = kitty_studio.rpc.handle_rpc_params(mut s, "camera.applyFocusPreset", "{\"name\":\"Far\"}")
+    assert missing == "{\"error\":\"no_such_preset\"}"
+}
+
+test "jsonrpc envelope wraps results and errors" {
+    let s = kitty_studio.model.Studio.new()
+    let ok = kitty_studio.rpc.handle_jsonrpc(mut s, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"recording.start\",\"params\":{}}") ?? ""
+    assert ok.contains("\"id\":7") && ok.contains("\"ok\":true")
+    let err = kitty_studio.rpc.handle_jsonrpc(mut s, "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"nope\",\"params\":{}}") ?? ""
+    assert err.contains("\"code\":-32601") && err.contains("\"id\":\"abc\"")
+    let parse = kitty_studio.rpc.handle_jsonrpc(mut s, "{\"method\":\"studio.state\", oops") ?? ""
+    assert parse.contains("\"code\":-32700")
+    let shape = kitty_studio.rpc.handle_jsonrpc(mut s, "[1]") ?? ""
+    assert shape.contains("\"code\":-32600")
+}
+
+test "jsonrpc id is the envelope's, not one nested in params" {
+    let s = kitty_studio.model.Studio.new()
+    let out = kitty_studio.rpc.handle_jsonrpc(mut s, "{\"method\":\"scripts.open\",\"params\":{\"id\":\"welcome\"},\"id\":5}") ?? ""
+    assert out.contains("\"id\":5") && out.contains("no_such_script")
+}
+
+test "jsonrpc notifications run without a reply" {
+    let s = kitty_studio.model.Studio.new()
+    assert kitty_studio.rpc.handle_jsonrpc(mut s, "{\"method\":\"recording.start\"}").is_none()
+    assert s.is_recording
+}
+
+test "rpc params are unescaped, typed and required" {
+    let s = kitty_studio.model.Studio.new()
+    let set = kitty_studio.rpc.handle_rpc_params(mut s, "settings.setFilenamePrefix", "{\"prefix\":\"a\\\"b\"}")
+    assert set == "{\"ok\":true}" && s.recording.filename_prefix == "a\"b"
+    let missing = kitty_studio.rpc.handle_rpc_params(mut s, "device.setProperty", "{\"property\":\"previewVolume\"}")
+    assert missing == "{\"error\":\"invalid_value\"}" && s.preview_volume == 80
+    let fps = kitty_studio.rpc.handle_rpc_params(mut s, "settings.setMaxFramerate", "{\"fps\":9223372036854775807}")
+    assert fps == "{\"error\":\"invalid_value\"}" && s.recording.max_fps == 60
+    let one = kitty_studio.rpc.handle_rpc_params(mut s, "device.getProperty", "{\"property\":\"previewVolume\"}")
+    assert one == "{\"property\":\"previewVolume\",\"value\":80}"
+}
+
+test "one microphone for recordings and voice sync" {
+    let s = kitty_studio.model.Studio.new()
+    s.microphones.push(kitty_studio.model.Microphone { id: "desk", name: "Desk" })
+    assert handle_rpc_params(mut s, "settings.setMicrophone", "{\"id\":\"desk\"}") == "{\"ok\":true}"
+    assert s.recording.audio_source == "desk" && s.voice.source == "desk"
+    assert handle_rpc_params(mut s, "settings.setMicrophone", "{\"id\":\"gone\"}").contains("invalid_value")
+    handle_rpc_params(mut s, "settings.setMicrophone", "{\"id\":\"default\"}")
+    assert s.recording.audio_source == "default" && s.voice.source == ""
+    handle_rpc_params(mut s, "settings.setMicrophone", "{\"id\":\"\"}")
+    assert s.recording.audio_source == ""
+}
+
+test "background choices" {
+    let s = kitty_studio.model.Studio.new()
+    assert handle_rpc_params(mut s, "background.set", "{\"effect\":\"blur\",\"strength\":140}") == "{\"ok\":true}"
+    assert s.background.effect == .Blur && s.background.strength == 100
+    handle_rpc_params(mut s, "background.set", "{\"effect\":\"image\",\"image\":\"/p/a.png\"}")
+    assert s.background.original == "/p/a.png" && s.background.strength == 100
+    assert handle_rpc_params(mut s, "background.set", "{\"image\":\"a.png\"}").contains("invalid_value")
+    assert handle_rpc_params(mut s, "background.set", "{\"effect\":\"x\"}").contains("invalid_value")
+}

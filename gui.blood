@@ -1,0 +1,186 @@
+namespace kitty_studio.gui
+
+// Everything the desktop window (gui/*.qml) shows, in one reply it polls, and
+// the script editing it needs.
+
+@derive(std.Json)
+struct Item {
+    id: str,
+    name: str,
+    note: str = "",
+}
+
+@derive(std.Json, Copy)
+struct Picture {
+    zoom: i64,
+    pan: i64,
+    tilt: i64,
+    brightness: i64,
+    contrast: i64,
+    saturation: i64,
+    sharpness: i64,
+    exposureLocked: bool,
+    whiteBalanceLocked: bool,
+}
+
+@derive(std.Json)
+struct View {
+    devices: Vec<Item>,
+    device: str,
+    connected: bool,
+    picture: Picture,
+    ranges: Vec<kitty_studio.model.ControlRange>,
+    presets: Vec<kitty_studio.model.FramingPreset>,
+    recording: bool,
+    seconds: u64,
+    bytes: u64,
+    freeMb: u64,
+    lastItem: str,
+    recordError: str,
+    resolution: str,
+    quality: str,
+    codec: str,
+    fps: u64,
+    effects: bool,
+    effect: str,
+    blur: i64,
+    backgroundImage: str,
+    microphones: Vec<kitty_studio.model.Microphone>,
+    microphone: str,
+    scripts: Vec<Item>,
+    script: str,
+    lines: Vec<str>,
+    line: u64,
+    playing: bool,
+    voice: bool,
+    voiceStatus: str,
+    voiceError: str,
+    heard: str,
+    feedId: u64,
+    feedFile: str,
+    feedError: str,
+}
+
+// The window calls this several times a second, which also keeps its video on.
+pub fn state(mut s: kitty_studio.model.Studio) -> str {
+    s.feed.wanted = true
+    let devices: Vec<Item> = Vec.new()
+    let connected: bool = false
+    for d in s.devices {
+        if !d.node.is_empty() {
+            connected = true
+        }
+        devices.push(Item { id: d.id.clone(), name: d.name.clone(), note: if d.node.is_empty() { kitty_studio.model.device_kind_label(d.kind) } else { d.usb_speed.clone() } })
+    }
+    let scripts: Vec<Item> = Vec.new()
+    let lines: Vec<str> = Vec.new()
+    for sc in s.scripts {
+        scripts.push(Item { id: sc.id.clone(), name: sc.name.clone() })
+        if sc.id == s.current_script {
+            for b in sc.blocks {
+                lines.push(b.text.clone())
+            }
+        }
+    }
+    let cam = s.camera
+    std.json.encode(View {
+        devices,
+        device: s.selected_device.clone(),
+        connected,
+        picture: Picture { zoom: cam.zoom, pan: cam.pan, tilt: cam.tilt, brightness: cam.brightness, contrast: cam.contrast, saturation: cam.saturation, sharpness: cam.sharpness, exposureLocked: cam.exposure_locked, whiteBalanceLocked: !cam.auto_white_balance },
+        ranges: s.camera_ranges.clone(),
+        presets: s.framing_presets.clone(),
+        recording: s.is_recording,
+        seconds: s.active.seconds,
+        bytes: s.active.bytes,
+        freeMb: s.free_mb,
+        lastItem: s.last_item.clone(),
+        recordError: s.record_error.clone(),
+        resolution: kitty_studio.model.resolution_label(s.recording.max_resolution),
+        quality: std.text.ascii_lower_str(kitty_studio.model.quality_label(s.recording.quality)),
+        codec: if s.recording.codec == .HEVC { "hevc" } else { "h264" },
+        fps: s.recording.max_fps,
+        effects: s.feed.hub,
+        effect: match s.background.effect {
+            .None => "none",
+            .Blur => "blur",
+            .Image => "image",
+        },
+        blur: s.background.strength,
+        backgroundImage: s.background.original.clone(),
+        microphones: s.microphones.clone(),
+        microphone: s.recording.audio_source.clone(),
+        scripts,
+        script: s.current_script.clone(),
+        lines,
+        line: s.scroll_line,
+        playing: s.script_playing,
+        voice: s.script_playing && s.scroll.mode == .VoiceSync,
+        voiceStatus: kitty_studio.rpc.voice_status_str(s.voice.status),
+        voiceError: s.voice.error.clone(),
+        heard: s.voice.heard.clone(),
+        feedId: s.feed.id,
+        feedFile: s.feed.frame.clone(),
+        feedError: s.feed.error.clone(),
+    })
+}
+
+// File-safe id from a title: "Mi guion 2" -> "mi-guion-2".
+pub fn slug(name: str) -> str {
+    std.text.join(kitty_studio.voice.words_of(name, false), "-")
+}
+
+// Replaces the text of script `id`, or adds a new script when it is "".
+pub fn save_script(mut s: kitty_studio.model.Studio, id: str, name: str, text: str) -> str {
+    let title: str = name.replace("\n", " ").trim()
+    let blocks = kitty_studio.library.markdown_to_script("", text).blocks
+    let target: str = id.clone()
+    if id.is_empty() {
+        let base = slug(title)
+        if base.is_empty() {
+            return kitty_studio.rpc.error_json(.InvalidValue)
+        }
+        target = base.clone()
+        let n: u64 = 2
+        while !s.script_name(target).is_empty() {
+            target = "${base}-${n}"
+            n += 1
+        }
+        s.add_script(kitty_studio.model.PrompterScript { id: target.clone(), name: title, blocks, favorite: false, created_at: 0, modified_at: 0, folder: "Scripts", unsaved: false })
+    } else {
+        let found: bool = false
+        for sc in mut s.scripts {
+            if sc.id == id {
+                found = true
+                sc.blocks = blocks.clone()
+                if !title.is_empty() {
+                    sc.name = title.clone()
+                }
+            }
+        }
+        if !found {
+            return kitty_studio.rpc.error_json(.NoSuchScript)
+        }
+    }
+    s.current_script = target.clone()
+    s.scroll_line = 0
+    s.script_playing = false
+    s.library_changed = true
+    "{\"ok\":true,\"id\":\"${kitty_studio.rpc.json_escape(target)}\"}"
+}
+
+test "gui state is valid json and asks for video" {
+    let s = kitty_studio.ui.demo_studio()?
+    let v = std.json.Value.parse(state(mut s))?
+    assert v.get("script")?.as_str() == .Some("welcome") && v.get("lines")?.len() == 4
+    assert s.feed.wanted
+}
+
+test "scripts are created with unique ids and edited" {
+    let s = kitty_studio.model.Studio.new()
+    assert save_script(mut s, "", "Mi Guión", "# Hola\nuno").contains("mi-guion")
+    assert save_script(mut s, "", "Mi guion", "dos").contains("mi-guion-2")
+    save_script(mut s, "mi-guion", "", "tres")
+    assert s.scripts.len() == 2 && s.scripts[0].name == "Mi Guión" && s.scripts[0].blocks.len() == 1
+    assert save_script(mut s, "", "  ", "x").contains("invalid_value") && s.library_changed
+}

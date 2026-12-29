@@ -1,0 +1,500 @@
+namespace kitty_studio.voice
+
+// Voice Sync: follows the speaker through the script. voice/listen.py turns
+// the microphone into text locally with Vosk; the matcher here finds where in
+// the script those words are, so pauses, slips and asides do not lose the
+// place. Also paces the constant scrolling mode.
+
+const WORDS_PER_LINE: u64 = 8
+
+fn fold(c: u32) -> u32 {
+    // Lowercases ASCII and Latin-1; `plain` below drops the accents.
+    if (c >= 65 && c <= 90) || (c >= 192 && c <= 222 && c != 215) { c + 32 } else { c }
+}
+
+fn plain(c: u32) -> u32 {
+    match c {
+        224 | 225 | 226 | 227 | 228 => 97,
+        232 | 233 | 234 | 235 => 101,
+        236 | 237 | 238 | 239 => 105,
+        242 | 243 | 244 | 245 | 246 => 111,
+        249 | 250 | 251 | 252 => 117,
+        231 => 99,
+        _ => c,
+    }
+}
+
+fn is_word_char(c: u32) -> bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || (c >= 223 && c != 247 && c < 8192)
+}
+
+// Lowercase words of `text`. With `accents` they keep the spelling the
+// speech model knows; without, they are ready to compare.
+pub fn words_of(text: str, accents: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let word: str = ""
+    for ch in text.chars() {
+        let raw: u32 = ch
+        // Typographic apostrophe.
+        let c: u32 = if raw == 8217 { 39 } else { fold(raw) }
+        if is_word_char(c) || (c == 39 && !word.is_empty()) {
+            word.push(std.text.from_scalar(if accents { c } else { plain(c) }))
+        } else if !word.is_empty() {
+            out.push(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() {
+        out.push(word)
+    }
+    out
+}
+
+fn current_blocks(s: kitty_studio.model.Studio) -> Vec<kitty_studio.model.ScriptBlock> {
+    for sc in s.scripts {
+        if sc.id == s.current_script {
+            return sc.blocks.clone()
+        }
+    }
+    Vec.new()
+}
+
+// Every word of the current script with the block it belongs to.
+pub fn script_words(s: kitty_studio.model.Studio) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new()
+    let block: u64 = 0
+    for b in current_blocks(s) {
+        for w in move words_of(b.text, false) {
+            out.push((w, block))
+        }
+        block += 1
+    }
+    out
+}
+
+// How many of the last spoken words line up with the script ending at `end`,
+// allowing one skipped or extra word at a time.
+fn overlap(script: Vec<(str, u64)>, end: u64, spoken: Vec<str>) -> u64 {
+    let i: i64 = end.to_i64()
+    let j: i64 = spoken.len().to_i64() - 1
+    let hits: u64 = 0
+    while i >= 0 && j >= 0 {
+        if script[i.to_u64()].0 == spoken[j.to_u64()] {
+            hits += 1
+        } else if i >= 1 && script[(i - 1).to_u64()].0 == spoken[j.to_u64()] {
+            i -= 1
+            hits += 1
+        } else if j >= 1 && script[i.to_u64()].0 == spoken[(j - 1).to_u64()] {
+            j -= 1
+            hits += 1
+        }
+        i -= 1
+        j -= 1
+    }
+    hits
+}
+
+// Matches needed to move the cursor by `step` words: the next word needs no
+// proof, a jump ahead needs a phrase, and going back needs a long one.
+fn needed(step: i64) -> u64 {
+    if step < 0 {
+        5
+    } else if step <= 1 {
+        1
+    } else if step <= 4 {
+        2
+    } else if step <= 15 {
+        3
+    } else {
+        4
+    }
+}
+
+// New count of words read, given the last words heard. Stays put when nothing
+// near the cursor fits, as when the speaker goes off script.
+pub fn locate(script: Vec<(str, u64)>, cursor: u64, heard: str) -> u64 {
+    let all: Vec<str> = Vec.new()
+    for w in heard.split(" ") {
+        if w != "[unk]" {
+            for clean in move words_of(w, false) {
+                all.push(clean)
+            }
+        }
+    }
+    // The newest word may still be a wrong guess, so retry without it.
+    for drop in 0..2u64 {
+        if all.len() <= drop {
+            break
+        }
+        let to: u64 = all.len() - drop
+        let spoken = all.slice(if to > 6 { to - 6 } else { 0 }, to)
+        let last: str = spoken[spoken.len() - 1].clone()
+        let from: u64 = if cursor > 40 { cursor - 40 } else { 0 }
+        let until: u64 = if cursor + 60 < script.len() { cursor + 60 } else { script.len() }
+        let best: u64 = 0
+        let best_step: i64 = 0
+        let place: u64 = cursor
+        for end in from..until {
+            if script[end].0 != last {
+                continue
+            }
+            let step: i64 = (end + 1).to_i64() - cursor.to_i64()
+            let hits = overlap(script, end, spoken)
+            let near: i64 = if step < 0 { -step } else { step }
+            let best_near: i64 = if best_step < 0 { -best_step } else { best_step }
+            if hits >= needed(step) && (hits > best || (hits == best && near < best_near)) {
+                best = hits
+                best_step = step
+                place = end + 1
+            }
+        }
+        if best > 0 {
+            return place
+        }
+    }
+    cursor
+}
+
+// Spanish or English, whichever has more of its common words in the script.
+pub fn guess_language(words: Vec<(str, u64)>) -> str {
+    let es: u64 = 0
+    let en: u64 = 0
+    for (w, _) in words {
+        match w {
+            "de" | "la" | "el" | "que" | "y" | "los" | "las" | "en" | "un" | "una" | "con" | "para" | "del" | "por" => { es += 1 }
+            "the" | "of" | "and" | "to" | "is" | "you" | "we" | "in" | "for" | "with" | "are" | "this" | "it" | "on" => { en += 1 }
+            _ => (),
+        }
+    }
+    if es > en { "es" } else { "en" }
+}
+
+fn block_at(words: Vec<(str, u64)>, cursor: u64) -> u64 {
+    if words.is_empty() {
+        0
+    } else if cursor >= words.len() {
+        words[words.len() - 1].1
+    } else {
+        words[cursor].1
+    }
+}
+
+// Moves the cursor and the line that follows it; ends or loops at the end.
+fn move_to(mut s: kitty_studio.model.Studio, words: Vec<(str, u64)>, cursor: u64) {
+    s.voice.cursor = cursor
+    if cursor >= words.len() {
+        if s.scroll.loop_script {
+            s.voice.cursor = 0
+        } else {
+            s.script_playing = false
+        }
+    }
+    s.scroll_line = block_at(words, s.voice.cursor)
+}
+
+// A jump elsewhere (buttons, RPC, another script) moves the cursor along.
+pub fn follow_jumps(mut s: kitty_studio.model.Studio, words: Vec<(str, u64)>) {
+    if s.voice.cursor <= words.len() && s.scroll_line == block_at(words, s.voice.cursor) && s.voice.script == s.current_script {
+        return ()
+    }
+    s.voice.script = s.current_script.clone()
+    s.voice.cursor = 0
+    for i in 0..words.len() {
+        if words[i].1 >= s.scroll_line {
+            s.voice.cursor = i
+            break
+        }
+    }
+}
+
+// A non-empty environment variable.
+fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
+    let value = std.os.env(name) catch { NotFound { .. } => return .None }
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+fn data_dir() -> str needs { std.sys.Env } {
+    if env_value("KITTY_STUDIO_VOICE_DIR") is .Some(dir) {
+        return dir.clone()
+    }
+    if env_value("XDG_DATA_HOME") is .Some(data) {
+        return "${data}/kitty-studio/voice"
+    }
+    "${env_value("HOME") ?? "."}/.local/share/kitty-studio/voice"
+}
+
+fn is_listening(pid: u64) -> bool needs { std.sys.Fs } {
+    pid != 0 && (kitty_studio.usb.read_opt("/proc/${pid}/comm") ?? "").starts_with("python")
+}
+
+fn give_up(mut s: kitty_studio.model.Studio, status: kitty_studio.model.VoiceStatus, why: str) {
+    s.voice.status = status
+    s.voice.error = why.clone()
+    s.voice.pid = 0
+    s.script_playing = false
+}
+
+fn start(mut s: kitty_studio.model.Studio, words: Vec<(str, u64)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if words.is_empty() {
+        give_up(mut s, .Error, "the script has no words to follow")
+        return ()
+    }
+    if s.voice.cursor >= words.len() {
+        move_to(mut s, words, 0)
+    }
+    let dir = data_dir()
+    let language: str = if s.voice.language.is_empty() { guess_language(words) } else { s.voice.language.clone() }
+    let model = "${dir}/${language}"
+    if !(std.sys.Fs.exists("${dir}/listen.py") ?? false) || !(std.sys.Fs.exists(model) ?? false) {
+        give_up(mut s, .SetupRequired, "speech model \"${language}\" is not installed: run voice/setup.sh")
+        return ()
+    }
+    // Per-user memory-backed directory: what is said never reaches the disk.
+    let .Some(runtime) = env_value("XDG_RUNTIME_DIR") else {
+        give_up(mut s, .Error, "XDG_RUNTIME_DIR is not set")
+        return ()
+    }
+    let base = "${runtime}/kitty-studio-voice-${std.sys.Process.pid()}"
+    let spelled: Vec<str> = Vec.new()
+    for b in current_blocks(s) {
+        for w in move words_of(b.text, true) {
+            spelled.push(w)
+        }
+    }
+    let written: bool = try {
+        std.sys.write_text("${base}.words", std.text.join(spelled, " "))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !written {
+        give_up(mut s, .Error, "cannot write to ${runtime}")
+        return ()
+    }
+    let owner = "${std.sys.Process.pid()}"
+    let (ok, text) = kitty_studio.host.run_quiet(["sh", "-c", kitty_studio.host.LAUNCHER, "/dev/null", owner.clone(), "python3", "${dir}/listen.py", dir, model, "${base}.json", "${base}.words", owner, s.voice.source.clone()].to_vec())
+    let pid = std.num.parse_u64(text.trim()) catch { Malformed { .. } | std.Overflow { .. } => 0 }
+    if !ok || pid == 0 {
+        give_up(mut s, .Error, "the listener did not start")
+        return ()
+    }
+    s.voice.pid = pid
+    s.voice.file = "${base}.json"
+    s.voice.seq = 0
+    s.voice.heard = ""
+    s.voice.error = ""
+    s.voice.listening_to = s.current_script.clone()
+    s.voice.status = .Loading
+}
+
+// The listener removes its files when told to stop, not when it fails.
+fn clean_up(s: kitty_studio.model.Studio) needs { std.sys.Fs } {
+    if s.voice.file.is_empty() {
+        return ()
+    }
+    kitty_studio.host.remove_quiet(s.voice.file)
+    kitty_studio.host.remove_quiet(s.voice.file.replace(".json", ".words"))
+}
+
+fn stop(mut s: kitty_studio.model.Studio) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if is_listening(s.voice.pid) {
+        std.sys.Process.kill(s.voice.pid, 15) ?? ()
+        for _i in 0..20 {
+            if !is_listening(s.voice.pid) {
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+        }
+    }
+    clean_up(s)
+    s.voice.pid = 0
+    s.voice.heard = ""
+    if s.voice.status != .Error {
+        s.voice.status = .NotLoaded
+    }
+}
+
+@derive(std.Json, Eq, Show)
+struct Heard {
+    seq: u64 = 0,
+    status: str = "",
+    text: str = "",
+}
+
+fn listen(mut s: kitty_studio.model.Studio, words: Vec<(str, u64)>) needs { std.sys.Fs } {
+    let raw = kitty_studio.usb.read_opt(s.voice.file) ?? ""
+    let update = std.json.decode<Heard>(raw) catch { std.json.Bad { .. } => Heard {} }
+    if update.status == "error" {
+        clean_up(s)
+        give_up(mut s, .Error, update.text)
+        return ()
+    }
+    if !is_listening(s.voice.pid) {
+        clean_up(s)
+        give_up(mut s, .Error, "the listener stopped")
+        return ()
+    }
+    if update.seq == s.voice.seq || update.status != "ready" {
+        return ()
+    }
+    s.voice.seq = update.seq
+    s.voice.status = .Ready
+    s.voice.heard = update.text.clone()
+    let next = locate(words, s.voice.cursor, update.text)
+    if next != s.voice.cursor {
+        move_to(mut s, words, next)
+    }
+}
+
+// Brings playback up to date. Call it several times a second: it turns the
+// microphone on and off as Voice Sync starts and stops, and moves the script.
+pub fn tick(mut s: kitty_studio.model.Studio) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let voice_on: bool = s.script_playing && s.scroll.mode == .VoiceSync
+    if !s.script_playing && s.voice.pid == 0 {
+        s.voice.last_ms = 0
+        return ()
+    }
+    let words = script_words(s)
+    follow_jumps(mut s, words)
+    if s.voice.pid != 0 && (!voice_on || s.voice.listening_to != s.current_script) {
+        stop(mut s)
+    }
+    if voice_on {
+        if s.voice.pid == 0 {
+            start(mut s, words)
+        } else {
+            listen(mut s, words)
+        }
+        // The end of the script also ends listening, at once.
+        if !s.script_playing && s.voice.pid != 0 {
+            stop(mut s)
+        }
+    } else if s.script_playing {
+        pace(mut s, words, std.sys.Clock.now() / 1000000)
+    }
+}
+
+// Constant scrolling: advances by elapsed time.
+pub fn pace(mut s: kitty_studio.model.Studio, words: Vec<(str, u64)>, now_ms: u64) {
+    if s.voice.last_ms == 0 {
+        s.voice.last_ms = now_ms
+        if s.voice.cursor >= words.len() {
+            s.voice.cursor = 0
+        }
+        return ()
+    }
+    let steps: u64 = (now_ms - s.voice.last_ms) * s.scroll.speed_lines_per_min * WORDS_PER_LINE / 60000
+    if steps > 0 {
+        s.voice.last_ms = now_ms
+        move_to(mut s, words, s.voice.cursor + steps)
+    }
+}
+
+// One wrapped line of the script on screen, with the words it covers.
+@derive(Eq, Show)
+pub struct Line {
+    pub text: str,
+    pub first: u64,
+    pub end: u64,
+}
+
+pub fn layout(s: kitty_studio.model.Studio, columns: u64) -> Vec<Line> {
+    let out: Vec<Line> = Vec.new()
+    let count: u64 = 0
+    for b in current_blocks(s) {
+        let line = Line { text: "", first: count, end: count }
+        for token in b.text.replace("\n", " ").split(" ") {
+            if token.is_empty() {
+                continue
+            }
+            if !line.text.is_empty() && line.text.str_width() + 1 + token.str_width() > columns {
+                out.push(line)
+                line = Line { text: "", first: count, end: count }
+            }
+            if !line.text.is_empty() {
+                line.text.push(" ")
+            }
+            line.text.push(token)
+            count += words_of(token, false).len()
+            line.end = count
+        }
+        out.push(line)
+        out.push(Line { text: "", first: count, end: count })
+    }
+    out
+}
+
+pub fn status_label(s: kitty_studio.model.Studio) -> str {
+    match s.voice.status {
+        .SetupRequired | .Error => "Voice Sync: ${s.voice.error}",
+        .Loading => "Voice Sync: loading the speech model",
+        .Ready => "Voice Sync: listening - ${s.voice.heard}",
+        .PermissionRequired => "Voice Sync: needs microphone access",
+        .NotLoaded => if s.script_playing { "Playing at constant speed" } else { "Paused" },
+    }
+}
+
+priv fn read_aloud(script: Vec<(str, u64)>, from: u64, steps: Vec<str>) -> Vec<u64> {
+    let at: u64 = from
+    let out: Vec<u64> = Vec.new()
+    for heard in steps {
+        at = locate(script, at, heard)
+        out.push(at)
+    }
+    out
+}
+
+priv fn sample(text: str) -> kitty_studio.model.Studio {
+    let s = kitty_studio.model.Studio.new()
+    s.add_script(kitty_studio.library.markdown_to_script("t", text))
+    s
+}
+
+test "words fold case, accents and punctuation" {
+    assert words_of("¡Después, la CÁMARA!", false) == ["despues", "la", "camara"].to_vec()
+    assert words_of("Después: **Ñandú** don’t", true) == ["después", "ñandú", "don't"].to_vec()
+}
+
+test "voice follows reading, tolerates slips and ignores asides" {
+    let script = script_words(sample("# Hola\nBuenas noches a todos y bienvenidos de nuevo al canal\nHoy vamos a probar la nueva tarjeta de captura en directo"))
+    assert read_aloud(script, 0, ["hola", "hola buenas noches", "hola buenas noches a todos y"].to_vec()) == [1u64, 3, 6].to_vec()
+    // A misheard newest word does not move or lose the place.
+    assert locate(script, 3, "buenas noches a todos tarjeta") == 5
+    // Skipping ahead needs a phrase; a stray common word is not enough.
+    assert locate(script, 3, "de") == 3
+    assert locate(script, 3, "la nueva tarjeta de captura") == 20
+    // Off script: nothing fits, nothing moves.
+    assert locate(script, 6, "con [unk] buenas") == 6
+    assert locate(script, 6, "") == 6
+    // Rereading a sentence goes back.
+    assert locate(script, 20, "buenas noches a todos y bienvenidos") == 7
+}
+
+test "repeating the same hypothesis keeps the place" {
+    let script = script_words(sample("uno dos tres uno dos tres uno dos tres cuatro"))
+    let at = locate(script, 2, "uno dos tres")
+    assert at == 3 && locate(script, at, "uno dos tres") == 3
+}
+
+test "language guess, jumps and constant pace" {
+    let s = sample("Hoy vamos a probar la tarjeta de captura\nEl final de la prueba")
+    let words = script_words(s)
+    assert guess_language(words) == "es"
+    assert guess_language(script_words(sample("Welcome to the channel and check the levels"))) == "en"
+    s.scroll_line = 1
+    follow_jumps(mut s, words)
+    assert s.voice.cursor == 8
+    s.script_playing = true
+    s.scroll.speed_lines_per_min = 60
+    pace(mut s, words, 1000)
+    pace(mut s, words, 1500)
+    assert s.voice.cursor == 12 && s.script_playing
+    pace(mut s, words, 2500)
+    assert !s.script_playing
+}
+
+test "layout wraps and keeps word positions" {
+    let s = sample("uno dos tres cuatro\ncinco")
+    let lines = layout(s, 8)
+    assert lines[0] == Line { text: "uno dos", first: 0, end: 2 }
+    assert lines[1] == Line { text: "tres", first: 2, end: 3 }
+    assert lines[4].text == "cinco" && lines[4].first == 4
+}

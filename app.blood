@@ -1,0 +1,417 @@
+namespace kitty_studio.app
+
+// Command dispatcher. It lives outside `kitty_studio.main` because Blood
+// only resolves the default build entry when that namespace holds just main().
+
+pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.TlsRoots, http.Client, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let cmd = args.get_cloned(0) ?? ""
+    let demo = kitty_studio.ui.demo_studio() catch {
+        e => {
+            std.sys.Stdio.write_out("error: ${kitty_studio.ui.error_label(e)}\n")?
+            return 1
+        }
+    }
+    let library_dir = "kitty-studio-library"
+    let has_library: bool = false
+    let s = demo
+    let load_error: str = ""
+    try {
+        match kitty_studio.library.load_library_or_none(library_dir)? {
+            .Some(loaded) => {
+                s = loaded
+                has_library = true
+            }
+            .None => ()
+        }
+    } catch {
+        std.sys.IoError { .. } => { load_error = "${library_dir} cannot be read" }
+        std.json.Bad { .. } => { load_error = "${library_dir} has an invalid scripts.json or devices.json" }
+        std.Malformed { .. } => { load_error = "${library_dir} has a file that is not UTF-8 text" }
+    }
+    if !load_error.is_empty() {
+        // Going on with demo data would let a later save replace the library.
+        std.sys.Stdio.write_out("error: ${load_error}; fix or move it and try again\n")?
+        return 1
+    }
+    let camera_note = kitty_studio.host.attach(mut s)
+    if !camera_note.is_empty() {
+        std.sys.Stdio.write_out("camera: ${camera_note}\n")?
+    }
+    let presets_bad: bool = false
+    try {
+        let presets = kitty_studio.library.load_presets(library_dir)?
+        if !presets.is_empty() {
+            s.framing_presets = presets
+        }
+    } catch { std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => { presets_bad = true } }
+    if presets_bad {
+        std.sys.Stdio.write_out("error: ${library_dir}/presets.json is not valid; fix or move it and try again\n")?
+        return 1
+    }
+    let synced: Vec<str> = if has_library { kitty_studio.library.sync_from_disk(mut s, library_dir) } else { Vec.new() }
+    let settings_path: str = "kitty-studio-settings.json"
+    if !std.sys.Fs.exists(settings_path)? && has_library {
+        settings_path = std.path.join(library_dir, "settings.json")
+    }
+    let settings = kitty_studio.model.Settings.new()
+    if std.sys.Fs.exists(settings_path)? {
+        let settings_bad: bool = false
+        try {
+            settings = kitty_studio.store.load_settings(settings_path)?
+        } catch { std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => { settings_bad = true } }
+        if settings_bad {
+            std.sys.Stdio.write_out("error: ${settings_path} is not valid; fix or move it and try again\n")?
+            return 1
+        }
+    }
+    s.recording = settings.recording.clone()
+    s.theme = settings.theme
+    s.voice.language = settings.voice_language.clone()
+    s.voice.source = settings.voice_source.clone()
+    s.background = settings.background.clone()
+    s.now_stamp = kitty_studio.server.local_stamp()
+    let out: str = ""
+    let code: u8 = 0
+    match cmd {
+        "devices" => {
+            out = "${kitty_studio.ui.render_devices(s)}\n"
+        }
+        "capture" => {
+            out = "${kitty_studio.ui.render_capture_inspector(s)}\n"
+        }
+        "camera" => {
+            let demo_cam = s.clone()
+            demo_cam.factory_reset_camera()
+            out = "${kitty_studio.ui.render_camera_inspector(s)}\nFactory-reset demo (on a copy): zoom back to ${demo_cam.camera.zoom}%, badges ${std.text.join(kitty_studio.model.hud_badges(demo_cam.camera), " ")}\n"
+        }
+        "recording" => {
+            let _ = kitty_studio.host.refresh(mut s)
+            out = "${kitty_studio.ui.render_recording(s)}\nFree space: ${s.free_mb} MB (${s.used_disk_pct}% used)\n"
+        }
+        "record" => {
+            let seconds = std.num.parse_u64(args.get_cloned(1) ?? "10") catch { Malformed { .. } | std.Overflow { .. } => 0 }
+            if seconds == 0 || seconds > 86400 {
+                out = "usage: record [SECONDS]\n"
+                code = 2
+            } else {
+                let (text, record_code) = kitty_studio.app.record(mut s, seconds)?
+                out = text
+                code = record_code
+            }
+        }
+        "snapshot" => {
+            let before = s.clone()
+            let reply = kitty_studio.rpc.handle_rpc(mut s, "recording.snapshot")
+            let why = kitty_studio.host.apply(before, mut s)
+            if why.is_empty() && !s.last_item.is_empty() {
+                out = "Saved ${s.last_item}\n"
+            } else {
+                out = "${if why.is_empty() { reply } else { why }}\n"
+                code = 1
+            }
+        }
+        "prompter" => {
+            out = "${kitty_studio.ui.render_prompter(s)}\n"
+        }
+        "scripts" => {
+            kitty_studio.store.save_scripts(s.scripts, "kitty-studio-scripts.json")?
+            let loaded_count: u64 = try {
+                let loaded = kitty_studio.store.load_scripts("kitty-studio-scripts.json")?
+                loaded.len() + s.search_scripts("wel").len()
+            } catch {
+                std.json.Bad { .. } => 0,
+                std.Malformed { .. } => 0,
+                _ => ?
+            }
+            let demo_scripts = s.clone()
+            let removed_note: str = "not deleted"
+            try {
+                let gone = demo_scripts.delete_script("beta-notes")?
+                removed_note = "deleted from demo copy: ${gone.name}"
+            } catch { e => removed_note = "delete failed: ${kitty_studio.ui.error_label(e)}" }
+            out = "${kitty_studio.ui.render_scripts(s)}\nSaved kitty-studio-scripts.json - loaded ${loaded_count} entries (incl. search \"wel\" hits)\n${removed_note}\n"
+        }
+        "settings" => {
+            kitty_studio.store.save_settings(settings, "kitty-studio-settings.json")?
+            out = "Settings saved to kitty-studio-settings.json (theme ${settings.theme}, channel ${settings.update_channel}, codec ${kitty_studio.model.codec_label(settings.recording.codec)}, start at login ${if settings.start_at_login { "on" } else { "off" }})\n"
+        }
+        "shortcuts" => {
+            let body: str = ""
+            try {
+                s.add_shortcut(kitty_studio.model.ShortcutBinding { device_id: "capture-4kx", action: "startStopRecording", combo: "cmd+shift+r" })?
+                body.push("cmd+shift+r -> startStopRecording\n")
+            } catch { e => body.push("add failed: ${kitty_studio.ui.error_label(e)}\n") }
+            try {
+                s.add_shortcut(kitty_studio.model.ShortcutBinding { device_id: "prompter-xl", action: "switchToNextMode", combo: "CMD+SHIFT+R" })?
+                body.push("unexpected: conflict not reported\n")
+            } catch { e => body.push("conflict detected as expected: ${kitty_studio.ui.error_label(e)}\n") }
+            match s.shortcut_for("CMD+SHIFT+R") {
+                .Some(b) => {
+                    body.push("lookup cmd+shift+r -> ${b.action}\n")
+                }
+                .None => {
+                    body.push("lookup cmd+shift+r -> no binding\n")
+                }
+            }
+            body.push("${kitty_studio.ui.render_shortcuts(s)}\n")
+            out = body
+        }
+        "rpc" => {
+            // One-off calls end with the process, so nothing may keep running.
+            let method = args.get_cloned(1) ?? "studio.state"
+            if method == "recording.start" {
+                out = "use `record [SECONDS]`, or `serve` to control recording over RPC\n"
+                code = 2
+            } else {
+                let before = s.clone()
+                let reply = kitty_studio.rpc.handle_rpc_params(mut s, method, args.get_cloned(2) ?? "{}")
+                let why = kitty_studio.host.apply(before, mut s)
+                if s.framing_presets != before.framing_presets && why.is_empty() {
+                    kitty_studio.library.save_presets(s, library_dir)?
+                }
+                out = "${if why.is_empty() { reply } else { why }}\n"
+                code = if why.is_empty() { 0 } else { 1 }
+            }
+        }
+        "serve" => {
+            // 0 picks the first free port of the range the Stream Deck plugin tries.
+            let port = std.num.parse_u64(args.get_cloned(1) ?? "0") catch { Malformed { .. } | std.Overflow { .. } => 65536 }
+            if port > 65535 {
+                std.sys.Stdio.write_out("usage: serve [PORT]\n")?
+                return 2
+            }
+            kitty_studio.server.serve(mut s, port, library_dir, "")?
+            out = "server stopped\n"
+        }
+        "gui" => {
+            let window = kitty_studio.host.window_file()
+            if window.is_empty() {
+                out = "the window is missing next to the program: keep the gui folder there and run gui/build.sh once\n"
+                code = 1
+            } else {
+                kitty_studio.server.serve(mut s, 0, library_dir, window)?
+            }
+        }
+        "tui" => {
+            code = kitty_studio.tuiapp.run(s, library_dir, (args.get_cloned(1) ?? "") == "preview")
+        }
+        "library" => {
+            kitty_studio.library.save_library(s, library_dir)?
+            kitty_studio.store.save_settings(settings, std.path.join(library_dir, "settings.json"))?
+            let change_list: str = if synced.is_empty() { "none" } else { std.text.join(synced, ", ") }
+            out = "Library saved to ${library_dir} (settings.json, scripts.json, devices.json, <id>.md per script)\nScripts: ${s.scripts.len()}\nExternal changes merged: ${change_list}\n"
+        }
+        "usb" => {
+            let devices = kitty_studio.usb.enumerate_usb("/sys/bus/usb/devices")
+            let elgato = kitty_studio.usb.elgato_devices("/sys/bus/usb/devices")
+            let videos = kitty_studio.usb.list_video_devices("/dev")
+            let body: str = ""
+            body.push("USB devices via sysfs: ${devices.len()} (Elgato: ${elgato.len()})\n")
+            for d in devices {
+                let tag: str = if kitty_studio.usb.is_elgato(d) { " [ELGATO]" } else { "" }
+                body.push("${d.bus_dev} ${d.vendor_id}:${d.product_id} ${d.product} (${d.manufacturer}) serial=${d.serial}${tag}\n")
+            }
+            body.push("Video devices: ${std.text.join(videos, ", ")}\n")
+            out = body
+        }
+        "preview" => {
+            let before = s.clone()
+            s.preview_on = true
+            let why = kitty_studio.host.apply(before, mut s)
+            if why.is_empty() {
+                std.sys.Stdio.write_out("Preview open - close its window or press Ctrl+C to end\n")?
+                while s.preview_on {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 300000000 })
+                    kitty_studio.host.watch_preview(mut s)
+                }
+            } else {
+                out = "${why}\n"
+                code = 1
+            }
+        }
+        "voice" => {
+            if args.get_view(1) is .Some(source) {
+                s.voice.source = source.to_owned()
+            }
+            code = kitty_studio.app.follow_voice(mut s)?
+        }
+        "uvc" => {
+            let (text, uvc_code) = kitty_studio.uvc.command(args)
+            out = text
+            code = uvc_code
+        }
+        "chat" => {
+            let channel = args.get_cloned(1) ?? "twitch"
+            let body: str = ""
+            if channel == "youtube" || channel == "kick" {
+                let target = args.get_cloned(2) ?? ""
+                let feed: Vec<kitty_studio.model.ChatMessage> = Vec.new()
+                try {
+                    if channel == "kick" {
+                        let name = kitty_studio.chat.kick_channel(target)
+                        if name.is_empty() {
+                            fail kitty_studio.chat.ChatError { message: "usage: chat kick CHANNEL" }
+                        }
+                        feed = kitty_studio.chat.run_kick_feed(name, 5, 20000)?
+                    } else {
+                        let video = kitty_studio.chat.youtube_video(target)
+                        if video.is_empty() {
+                            fail kitty_studio.chat.ChatError { message: "usage: chat youtube VIDEO_ID_OR_URL" }
+                        }
+                        let api_key = std.os.env("YOUTUBE_API_KEY") catch { NotFound { .. } => fail kitty_studio.chat.ChatError { message: "set YOUTUBE_API_KEY to a YouTube Data API v3 key" } }
+                        feed = kitty_studio.chat.run_youtube_feed(api_key, video, 5, 20000)?
+                    }
+                } catch {
+                    kitty_studio.chat.ChatError { message } => {
+                        body.push("${message}\n")
+                        code = 1
+                    }
+                }
+                for m in feed {
+                    kitty_studio.chat.append_feed(mut s, m)
+                }
+                if code == 0 {
+                    body.push("Chat feed (${channel} ${target}): ${s.chat_log.len()} message(s)\n")
+                    body.push("${kitty_studio.rpc.handle_rpc(mut s, "chat.getFeed")}\n")
+                }
+            } else if channel == "ingest" {
+                let platform_name = args.get_cloned(2) ?? "twitch"
+                let path = args.get_cloned(3) ?? ""
+                let payload: str = ""
+                let read_failed: bool = false
+                try {
+                    payload = std.sys.Fs.read_text(path)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        read_failed = true
+                    }
+                    Malformed { .. } => {
+                        read_failed = true
+                    }
+                }
+                if read_failed {
+                    body.push("could not read payload file: ${path}\n")
+                    code = 1
+                } else {
+                    let platform: kitty_studio.model.ChatPlatform = match platform_name {
+                        "youtube" => .YouTube,
+                        "kick" => .Kick,
+                        _ => .Twitch,
+                    }
+                    for m in kitty_studio.chat.ingest_payload(platform, payload) {
+                        kitty_studio.chat.append_feed(mut s, m)
+                    }
+                    body.push("Ingested ${platform_name} payload from ${path}\n")
+                    body.push("${kitty_studio.rpc.handle_rpc(mut s, "chat.getFeed")}\n")
+                }
+            } else {
+                let name = kitty_studio.chat.twitch_channel(channel)
+                let feed: Vec<kitty_studio.model.ChatMessage> = Vec.new()
+                if name.is_empty() {
+                    body.push("not a Twitch channel name: ${channel}\n")
+                    code = 1
+                } else {
+                    try {
+                        feed = kitty_studio.chat.run_twitch_feed(name, 5, 20000)?
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            body.push("chat connection failed: network error\n")
+                            code = 1
+                        }
+                        std.Malformed { .. } => {
+                            body.push("chat connection failed: bad address\n")
+                            code = 1
+                        }
+                        e => {
+                            body.push("chat connection failed: ${e}\n")
+                            code = 1
+                        }
+                    }
+                }
+                for m in feed {
+                    kitty_studio.chat.append_feed(mut s, m)
+                }
+                body.push("Chat feed (${channel}): ${s.chat_log.len()} message(s) retained\n")
+                body.push("${kitty_studio.rpc.handle_rpc(mut s, "chat.getFeed")}\n")
+            }
+            out = body
+        }
+        "help" => {
+            out = kitty_studio.ui.usage()
+        }
+        "" => {
+            let lib_line: str = if !has_library {
+                "Library: not created yet, showing demo data (run `library` to save it)"
+            } else if synced.is_empty() {
+                "Library: ${library_dir} (no external changes)"
+            } else {
+                "Library: ${synced.len()} external change(s) loaded: ${std.text.join(synced, ", ")}"
+            }
+            out = "${kitty_studio.ui.render_dashboard(s)}\n${lib_line}\n"
+        }
+        _ => {
+            code = 2
+            out = "Unknown command \"${cmd}\"\n${kitty_studio.ui.usage()}"
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    code
+}
+
+// Records for `seconds`, or until the recorder stops by itself.
+fn record(mut s: kitty_studio.model.Studio, seconds: u64) -> (str, u8) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let _ = kitty_studio.host.refresh(mut s)
+    let before = s.clone()
+    let reply = kitty_studio.rpc.handle_rpc(mut s, "recording.start")
+    if !s.is_recording {
+        return ("${reply}\n", 1)
+    }
+    let why = kitty_studio.host.apply(before, mut s)
+    if !why.is_empty() {
+        return ("${why}\n", 1)
+    }
+    std.sys.Stdio.write_out("Recording ${s.active.file} for ${seconds} s\n")?
+    while s.is_recording && s.active.seconds < seconds {
+        std.sys.Clock.sleep(std.time.Duration { ns: 250000000 })
+        let ended = kitty_studio.host.refresh(mut s)
+        if !ended.is_empty() {
+            return ("Recording ended: ${ended}\n", 1)
+        }
+    }
+    let running = s.clone()
+    let _ = kitty_studio.rpc.handle_rpc(mut s, "recording.stop")
+    let stop_error = kitty_studio.host.apply(running, mut s)
+    if !stop_error.is_empty() {
+        return ("${stop_error}\n", 1)
+    }
+    ("Saved ${s.last_item} (${s.active.bytes / 1024} KB)\n", 0)
+}
+
+// Follows the current script by voice, printing each line as it is reached.
+fn follow_voice(mut s: kitty_studio.model.Studio) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let lines = kitty_studio.voice.layout(s, 72)
+    let total = kitty_studio.voice.script_words(s).len()
+    s.toggle_voice_sync()
+    std.sys.Stdio.write_out("Voice Sync: \"${s.script_name(s.current_script)}\" - read aloud, Ctrl+C stops\n")?
+    let shown: u64 = 0
+    while s.script_playing || s.voice.pid != 0 {
+        kitty_studio.voice.tick(mut s)
+        for i in shown..lines.len() {
+            if lines[i].first >= s.voice.cursor {
+                break
+            }
+            shown = i + 1
+            if !lines[i].text.is_empty() {
+                std.sys.Stdio.write_out("[${s.voice.cursor}/${total}] ${lines[i].text}\n")?
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+    }
+    if !s.voice.error.is_empty() {
+        std.sys.Stdio.write_out("${s.voice.error} (word ${s.voice.cursor} of ${total})\n")?
+        return 1
+    }
+    std.sys.Stdio.write_out("End of script\n")?
+    0
+}

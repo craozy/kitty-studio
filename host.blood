@@ -1,0 +1,788 @@
+namespace kitty_studio.host
+
+// Side effects behind the pure Studio model: recording and snapshots through
+// ffmpeg, camera controls through V4L2, disk space through df. Callers change
+// the model first and then call `apply` with the state before the change.
+
+pub fn encoder_args(rec: kitty_studio.model.RecordingSettings) -> Vec<str> {
+    let codec: str = match rec.codec {
+        .H264 => "libx264",
+        .HEVC => "libx265",
+    }
+    let crf: str = match rec.quality {
+        .Low => "30",
+        .Standard => "25",
+        .High => "20",
+        .Maximum => "16",
+    }
+    ["-c:v", codec, "-preset", "veryfast", "-crf", crf, "-pix_fmt", "yuv420p", "-g", "30"].to_vec()
+}
+
+pub fn frame_size(res: kitty_studio.model.Resolution) -> str {
+    match res {
+        .P720 => "1280x720",
+        .P1080 => "1920x1080",
+        .P1440 => "2560x1440",
+        .P2160 => "3840x2160",
+    }
+}
+
+fn input_args(d: kitty_studio.model.Device, rec: kitty_studio.model.RecordingSettings) -> Vec<str> {
+    let out: Vec<str> = ["-f", "v4l2"].to_vec()
+    if d.kind == .Camera {
+        // Facecams reach their full frame rate only in Motion-JPEG.
+        out.push("-input_format")
+        out.push("mjpeg")
+    }
+    for a in ["-video_size", frame_size(rec.max_resolution), "-framerate", "${rec.max_fps}", "-i", d.node.clone()] {
+        out.push(a.clone())
+    }
+    out
+}
+
+pub fn record_args(d: kitty_studio.model.Device, rec: kitty_studio.model.RecordingSettings, file: str) -> Vec<str> {
+    // `start` has already refused to replace an existing recording; -y is for
+    // the window's frame file, which is replaced all the time.
+    let out: Vec<str> = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"].to_vec()
+    if !rec.audio_source.is_empty() {
+        // Same clock as the sound, so that -isync can line both up; opening
+        // the camera takes far longer than opening the microphone.
+        out.push("-ts")
+        out.push("mono2abs")
+    }
+    for a in input_args(d, rec) {
+        out.push(a.clone())
+    }
+    if !rec.audio_source.is_empty() {
+        for a in ["-isync", "0", "-f", "pulse", "-i", rec.audio_source.clone(), "-c:a", "aac", "-b:a", "192k"] {
+            out.push(a.clone())
+        }
+    }
+    for a in encoder_args(rec) {
+        out.push(a.clone())
+    }
+    // Fragments keep the file playable even if the recorder is killed.
+    for a in ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", file.clone()] {
+        out.push(a.clone())
+    }
+    out
+}
+
+// A camera has one reader, so while recording the recorder itself feeds the
+// preview window. UDP lets that window close without disturbing the file.
+const PREVIEW_URL: str = "udp://127.0.0.1:27185"
+
+fn feed_args() -> Vec<str> {
+    ["-map", "0:v", "-vf", "scale=960:-2", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-g", "15", "-f", "mpegts", "${PREVIEW_URL}?pkt_size=1316"].to_vec()
+}
+
+pub fn preview_args(d: kitty_studio.model.Device, rec: kitty_studio.model.RecordingSettings, from_recorder: bool) -> Vec<str> {
+    let out: Vec<str> = ["ffplay", "-hide_banner", "-loglevel", "error", "-an", "-window_title", "kitty-studio - preview", "-x", "960", "-fflags", "nobuffer", "-flags", "low_delay", "-framedrop"].to_vec()
+    if from_recorder {
+        for a in ["-probesize", "200000", "-analyzeduration", "500000", "-i", PREVIEW_URL] {
+            out.push(a.clone())
+        }
+    } else {
+        for a in input_args(d, rec) {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+// Recording from the hub: whole JPEGs through a FIFO, timed as they arrive.
+pub fn hub_record_args(fifo: str, rec: kitty_studio.model.RecordingSettings, file: str) -> Vec<str> {
+    let out: Vec<str> = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-n", "-use_wallclock_as_timestamps", "1", "-analyzeduration", "0", "-fpsprobesize", "0", "-f", "mpjpeg", "-i", fifo.clone()].to_vec()
+    if !rec.audio_source.is_empty() {
+        for a in ["-isync", "0", "-f", "pulse", "-i", rec.audio_source.clone(), "-c:a", "aac", "-b:a", "192k"] {
+            out.push(a.clone())
+        }
+    }
+    for a in move encoder_args(rec) {
+        out.push(a)
+    }
+    // Without its own time base the encoder would round to 25 frames a second.
+    for a in ["-fps_mode", "vfr", "-enc_time_base:v", "1:90000", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", file.clone()] {
+        out.push(a.clone())
+    }
+    out
+}
+
+// Runs "$@" in the background and prints its pid. The watcher ends it when
+// the owner ($1) dies, so a crash never leaves the camera recording.
+pub const LAUNCHER: str = "log=$$0; owner=$$1; shift; \"$$@\" </dev/null >/dev/null 2>\"$$log\" & p=$$!; echo $$p; (exec >/dev/null 2>&1; while kill -0 $$p; do kill -0 $$owner || { kill -TERM $$p; exit; }; sleep 1; done) &"
+
+// Same, and the camera picture goes too when the owner dies. Never for
+// recordings, whose file must stay.
+const FEED_LAUNCHER: str = "log=$$0; owner=$$1; shift; \"$$@\" </dev/null >/dev/null 2>\"$$log\" & p=$$!; echo $$p; (exec >/dev/null 2>&1; while kill -0 $$p; do kill -0 $$owner || { kill -TERM $$p; sleep 1; rm -f \"$${log%.log}\"*; exit; }; sleep 1; done) &"
+
+pub fn run_quiet(argv: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        cmd.args.push(argv[i].clone())
+    }
+    std.sys.timeout(mut cmd, 20000000000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return (false, "${argv[0]} is not installed") }
+    match out.status {
+        .Code { code } => if code == 0 { (true, out.stdout) } else { (false, out.stderr.trim()) },
+        _ => (false, "${argv[0]} was interrupted"),
+    }
+}
+
+@derive(std.Json)
+struct Source {
+    name: str = "",
+    description: str = "",
+    monitor_source: str = "",
+}
+
+// Microphones in `pactl -f json list sources` output. Monitors play back what
+// the speakers do, so they are left out.
+pub fn parse_sources(text: str) -> Vec<kitty_studio.model.Microphone> {
+    let out: Vec<kitty_studio.model.Microphone> = Vec.new()
+    let all = std.json.decode<Vec<Source>>(text) catch { std.json.Bad { .. } => return out }
+    for s in all {
+        if s.monitor_source.is_empty() && !s.name.is_empty() && !s.name.ends_with(".monitor") {
+            out.push(kitty_studio.model.Microphone { id: s.name.clone(), name: if s.description.is_empty() { s.name.clone() } else { s.description.clone() } })
+        }
+    }
+    out
+}
+
+pub fn list_microphones() -> Vec<kitty_studio.model.Microphone> needs { std.sys.Process } {
+    let (ok, text) = run_quiet(["pactl", "-f", "json", "list", "sources"].to_vec())
+    if ok { parse_sources(text) } else { Vec.new() }
+}
+
+// (free MB, used percent) from `df -Pk` output.
+pub fn parse_df(text: str) -> Option<(u64, u64)> {
+    let cols: Vec<str> = Vec.new()
+    let last: str = ""
+    for line in text.lines() {
+        if !line.trim().is_empty() {
+            last = line.clone()
+        }
+    }
+    for w in last.split(" ") {
+        if !w.is_empty() {
+            cols.push(w.clone())
+        }
+    }
+    if cols.len() < 6 {
+        return .None
+    }
+    let free = std.num.parse_u64(cols[3]) catch { Malformed { .. } | std.Overflow { .. } => return .None }
+    let used = std.num.parse_u64(cols[4].replace("%", "")) catch { Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some((free / 1024, used))
+}
+
+fn is_process(pid: u64, name: str) -> bool needs { std.sys.Fs } {
+    pid != 0 && (kitty_studio.usb.read_opt("/proc/${pid}/comm") ?? "") == name
+}
+
+fn is_running(pid: u64) -> bool needs { std.sys.Fs } {
+    is_process(pid, "ffmpeg")
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+// Updates disk and recording figures. Returns why a recording ended by
+// itself (recorder gone, or under 300 MB free), "" otherwise.
+pub fn refresh(mut s: kitty_studio.model.Studio) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir: str = if std.sys.Fs.exists(s.recording.save_path) ?? false { s.recording.save_path.clone() } else { "." }
+    let (ok, text) = run_quiet(["df", "-Pk", dir].to_vec())
+    if ok {
+        match parse_df(text) {
+            .Some((free, used)) => {
+                s.free_mb = free
+                s.used_disk_pct = used
+            }
+            .None => ()
+        }
+    }
+    if s.active.pid == 0 {
+        return ""
+    }
+    s.active.seconds = (now_ms() - s.active.started_ms) / 1000
+    s.active.bytes = file_size(s.active.file)
+    if !is_running(s.active.pid) {
+        s.is_recording = false
+        s.active.pid = 0
+        return "the recorder stopped: ${last_error(s.active.file)}"
+    }
+    if s.free_mb < 300 {
+        s.is_recording = false
+        kitty_studio.host.stop(mut s)
+        return "storage almost full"
+    }
+    ""
+}
+
+fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    st.len
+}
+
+fn last_error(file: str) -> str needs { std.sys.Fs } {
+    let text = kitty_studio.usb.read_opt("${file}.log") ?? ""
+    let first = text.lines().get_cloned(0) ?? ""
+    if first.is_empty() { "no details" } else { first }
+}
+
+pub fn remove_quiet(path: str) needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+// Extra output of whatever process holds the camera: the newest frame, as the
+// camera made it. The window shows each one as it lands and snapshots copy
+// it. Encoding a stream for the window instead took 145 ms against 23 ms.
+fn window_args(d: kitty_studio.model.Device, frame: str) -> Vec<str> {
+    let out: Vec<str> = ["-map", "0:v"].to_vec()
+    let codec: Vec<str> = if d.kind == .Camera { ["-c:v", "copy"].to_vec() } else { ["-c:v", "mjpeg", "-q:v", "3"].to_vec() }
+    for a in move codec {
+        out.push(a)
+    }
+    for a in ["-f", "image2", "-update", "1", "-atomic_writing", "1", frame.clone()] {
+        out.push(a.clone())
+    }
+    out
+}
+
+fn data_dir() -> str needs { std.sys.Env } {
+    let data = std.os.env("XDG_DATA_HOME") catch { NotFound { .. } => "${std.os.env("HOME") ?? "."}/.local/share" }
+    "${data}/kitty-studio"
+}
+
+// Installed by fx/setup.sh.
+pub fn hub_dir() -> str needs { std.sys.Env } {
+    std.os.env("KITTY_STUDIO_FX_DIR") catch { NotFound { .. } => "${data_dir()}/fx" }
+}
+
+pub fn has_hub() -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.exists("${hub_dir()}/kitty-fx") ?? false
+}
+
+pub fn control_text(b: kitty_studio.model.Background, fifo: str) -> str {
+    let effect: str = match b.effect {
+        .None => "none",
+        .Blur => "blur",
+        .Image => if b.image.is_empty() { "none" } else { "image" },
+    }
+    let out: str = "effect ${effect}\nstrength ${b.strength}\n"
+    if !b.image.is_empty() {
+        out.push("image ${b.image}\n")
+    }
+    if !fifo.is_empty() {
+        out.push("record ${fifo}\n")
+    }
+    out
+}
+
+// Tells the hub what to do; it follows within a frame or two.
+fn write_control(s: kitty_studio.model.Studio, recording: bool) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text("${s.feed.frame}.ctl", control_text(s.background, if recording { "${s.feed.frame}.fifo" } else { "" }))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn feed_alive(s: kitty_studio.model.Studio) -> bool needs { std.sys.Fs } {
+    is_process(s.feed.pid, if s.feed.hub { "kitty-fx" } else { "ffmpeg" })
+}
+
+// Copies the chosen picture as a JPEG that fills the camera's shape.
+fn prepare_background(mut s: kitty_studio.model.Studio) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dir = data_dir()
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return "cannot create ${dir}" }
+    // A new name each time: the hub keeps the last picture by name.
+    let file = "${dir}/background-${s.now_stamp}.jpg"
+    let (ok, text) = run_quiet(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", s.background.original.clone(), "-vf", "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080", "-frames:v", "1", "-update", "1", "-q:v", "2", "-pix_fmt", "yuvj420p", file.clone()].to_vec())
+    if !ok || file_size(file) == 0 {
+        return "that picture cannot be used: ${text}"
+    }
+    if s.background.image != file {
+        remove_quiet(s.background.image)
+    }
+    s.background.image = file
+    ""
+}
+
+fn open_feed(mut s: kitty_studio.model.Studio) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    s.feed.retry_ms = now_ms() + 3000
+    let .Some(device) = kitty_studio.devices.source(s) else {
+        s.feed.error = "no camera connected"
+        return ()
+    }
+    if !kitty_studio.host.prepare_frame(mut s) {
+        return ()
+    }
+    let argv: Vec<str> = ["sh", "-c", FEED_LAUNCHER, "${s.feed.frame}.log", "${std.sys.Process.pid()}"].to_vec()
+    // The hub reads Motion-JPEG, which capture cards do not send.
+    s.feed.hub = device.kind == .Camera && has_hub() && write_control(s, false)
+    if s.feed.hub {
+        let size = frame_size(s.recording.max_resolution)
+        let dir = hub_dir()
+        for a in ["env", "OMP_WAIT_POLICY=passive", "${dir}/kitty-fx", device.node.clone(), size.split("x").get_cloned(0) ?? "", size.split("x").get_cloned(1) ?? "", "${s.recording.max_fps}", s.feed.frame.clone(), "${s.feed.frame}.ctl", "${dir}/rvm.onnx"] {
+            argv.push(a.clone())
+        }
+    } else {
+        for a in ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] {
+            argv.push(a.clone())
+        }
+        for a in input_args(device, s.recording) {
+            argv.push(a.clone())
+        }
+        for a in window_args(device, s.feed.frame) {
+            argv.push(a.clone())
+        }
+    }
+    let (_, text) = run_quiet(argv)
+    s.feed.pid = std.num.parse_u64(text.trim()) catch { Malformed { .. } | std.Overflow { .. } => 0 }
+    s.feed.id += 1
+}
+
+fn prepare_frame(mut s: kitty_studio.model.Studio) -> bool needs { std.sys.Process, std.sys.Env } {
+    let dir = std.os.env("XDG_RUNTIME_DIR") catch {
+        NotFound { .. } => {
+            s.feed.error = "XDG_RUNTIME_DIR is not set"
+            return false
+        }
+    }
+    s.feed.frame = "${dir}/kitty-studio-frame-${std.sys.Process.pid()}.jpg"
+    true
+}
+
+fn close_feed(mut s: kitty_studio.model.Studio) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if feed_alive(s) {
+        std.sys.Process.kill(s.feed.pid, 15) ?? ()
+        for _i in 0..60 {
+            if !feed_alive(s) {
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+        }
+    }
+    s.feed.pid = 0
+}
+
+// Keeps the window's video running: starts it, restarts it if the camera was
+// busy, and lets the camera go when the window is gone.
+pub fn tend_feed(mut s: kitty_studio.model.Studio) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let now = now_ms()
+    if s.feed.wanted && now > s.feed.seen_ms + 5000 {
+        s.feed.wanted = false
+    }
+    if !s.feed.wanted {
+        if s.feed.hub && s.active.pid != 0 {
+            // The recording comes from the hub too.
+            return ()
+        }
+        if s.feed.pid != 0 {
+            close_feed(mut s)
+        }
+        if !s.feed.frame.is_empty() && s.active.pid == 0 {
+            remove_quiet(s.feed.frame)
+            for end in [".log", ".ctl", ".fifo"] {
+                remove_quiet("${s.feed.frame}${end}")
+            }
+            s.feed.frame = ""
+        }
+        return ()
+    }
+    if s.active.pid != 0 && !s.feed.hub {
+        // The recorder feeds the window meanwhile.
+        return ()
+    }
+    if s.feed.pid != 0 && !feed_alive(s) {
+        s.feed.pid = 0
+        s.feed.error = last_error(s.feed.frame)
+    } else if s.feed.pid != 0 && now + 1000 > s.feed.retry_ms {
+        // Two seconds alive: the camera opened.
+        s.feed.error = ""
+    }
+    if s.feed.pid == 0 && now >= s.feed.retry_ms {
+        open_feed(mut s)
+    }
+}
+
+fn close_preview(mut s: kitty_studio.model.Studio) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if is_process(s.preview_pid, "ffplay") {
+        std.sys.Process.kill(s.preview_pid, 15) ?? ()
+        for _i in 0..30 {
+            if !is_process(s.preview_pid, "ffplay") {
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+        }
+    }
+    s.preview_pid = 0
+}
+
+fn open_preview(mut s: kitty_studio.model.Studio) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(device) = kitty_studio.devices.source(s) else { return "no connected camera or capture card to preview" }
+    let log = std.path.join("/tmp", "kitty-studio-preview-${std.sys.Process.pid()}.log")
+    let argv: Vec<str> = ["sh", "-c", LAUNCHER, log.clone(), "${std.sys.Process.pid()}"].to_vec()
+    for a in preview_args(device, s.recording, s.active.pid != 0) {
+        argv.push(a.clone())
+    }
+    let (ok, text) = run_quiet(argv)
+    let pid = std.num.parse_u64(text.trim()) catch { Malformed { .. } | std.Overflow { .. } => 0 }
+    if !ok || pid == 0 {
+        return "the preview did not start"
+    }
+    s.preview_pid = pid
+    for _i in 0..8 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+        if !is_process(pid, "ffplay") {
+            s.preview_pid = 0
+            let why = (kitty_studio.usb.read_opt(log) ?? "").lines().get_cloned(0) ?? "ffplay is not installed"
+            remove_quiet(log)
+            return "preview: ${why}"
+        }
+    }
+    remove_quiet(log)
+    ""
+}
+
+// Notices when the user closes the preview window.
+pub fn watch_preview(mut s: kitty_studio.model.Studio) needs { std.sys.Fs } {
+    if s.preview_pid != 0 && !is_process(s.preview_pid, "ffplay") {
+        s.preview_pid = 0
+        s.preview_on = false
+    }
+}
+
+fn start(mut s: kitty_studio.model.Studio) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    s.record_error = ""
+    let .Some(device) = kitty_studio.devices.source(s) else { return "no connected camera or capture card to record from" }
+    std.sys.Fs.make_dir_all(s.recording.save_path) catch { std.sys.IoError { .. } => return "cannot create ${s.recording.save_path}" }
+    let file = std.path.join(s.recording.save_path, "${s.active.file}.mp4")
+    if std.sys.Fs.exists(file) ?? true {
+        return "${file} already exists"
+    }
+    let argv: Vec<str> = ["sh", "-c", LAUNCHER, "${file}.log", "${std.sys.Process.pid()}"].to_vec()
+    let from_hub: bool = s.feed.hub && feed_alive(s)
+    if from_hub {
+        let fifo = "${s.feed.frame}.fifo"
+        remove_quiet(fifo)
+        let (made, _) = run_quiet(["mkfifo", "-m", "600", fifo.clone()].to_vec())
+        if !made {
+            return "cannot create ${fifo}"
+        }
+        for a in hub_record_args(fifo, s.recording, file) {
+            argv.push(a.clone())
+        }
+    } else {
+        for a in record_args(device, s.recording, file) {
+            argv.push(a.clone())
+        }
+    }
+    if s.preview_on && !from_hub {
+        for a in move feed_args() {
+            argv.push(a)
+        }
+    }
+    if s.feed.wanted && !s.feed.frame.is_empty() && !from_hub {
+        for a in window_args(device, s.feed.frame) {
+            argv.push(a.clone())
+        }
+        s.feed.id += 1
+    }
+    let (ok, text) = run_quiet(argv)
+    if !ok {
+        return text
+    }
+    let pid = std.num.parse_u64(text.trim()) catch { Malformed { .. } | std.Overflow { .. } => return "the recorder did not start" }
+    s.active = kitty_studio.model.ActiveRecording { pid, file: file.clone(), started_ms: now_ms() }
+    if from_hub && !write_control(s, true) {
+        std.sys.Process.kill(pid, 15) ?? ()
+        return "cannot reach the camera hub"
+    }
+    // A busy camera or an unsupported mode fails within the first moments.
+    // From the hub only the microphone can, and at once.
+    for _i in 0..if from_hub { 3u64 } else { 10u64 } {
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+        if !is_running(pid) {
+            let why = last_error(file)
+            remove_quiet("${file}.log")
+            if from_hub {
+                let _ = write_control(s, false)
+            }
+            return "ffmpeg: ${why}"
+        }
+    }
+    if !from_hub {
+        // Count from here: opening the camera takes about a second.
+        s.active.started_ms = now_ms()
+    }
+    ""
+}
+
+fn stop(mut s: kitty_studio.model.Studio) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid = s.active.pid
+    // The hub closes the FIFO and the recorder finishes what it has.
+    let from_hub: bool = s.feed.hub && feed_alive(s) && write_control(s, false)
+    if is_running(pid) && !from_hub {
+        std.sys.Process.kill(pid, 15) ?? ()
+    }
+    let ending: bool = false
+    for i in 0..100u64 {
+        if !is_running(pid) {
+            break
+        }
+        if from_hub && !ending && (i == 60 || !(std.sys.Fs.exists("${s.feed.frame}.fifo") ?? false)) {
+            // The hub removes the FIFO after its last picture.
+            std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+            std.sys.Process.kill(pid, 15) ?? ()
+            ending = true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+    }
+    s.active.bytes = file_size(s.active.file)
+    s.active.pid = 0
+    if s.active.bytes == 0 {
+        return "nothing was recorded: ${last_error(s.active.file)}"
+    }
+    remove_quiet("${s.active.file}.log")
+    s.last_item = s.active.file.clone()
+    ""
+}
+
+fn snapshot(mut s: kitty_studio.model.Studio, name: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let .Some(device) = kitty_studio.devices.source(s) else { return "no connected camera or capture card to take a snapshot from" }
+    std.sys.Fs.make_dir_all(s.recording.save_path) catch { std.sys.IoError { .. } => return "cannot create ${s.recording.save_path}" }
+    let file = std.path.join(s.recording.save_path, "${name}.jpg")
+    if (s.feed.pid != 0 || s.active.pid != 0) && file_size(s.feed.frame) > 0 {
+        // The window's stream already keeps the newest full-size frame.
+        let saved: bool = try {
+            std.sys.Fs.write(file, std.sys.Fs.read(s.feed.frame)?)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if saved {
+            s.last_item = file
+            return ""
+        }
+        return "cannot write ${file}"
+    }
+    let argv: Vec<str> = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-n"].to_vec()
+    if s.active.pid != 0 {
+        // The camera serves one reader, so take the newest recorded frame.
+        for a in ["-sseof", "-3", "-i", s.active.file.clone()] {
+            argv.push(a.clone())
+        }
+    } else {
+        for a in input_args(device, s.recording) {
+            argv.push(a.clone())
+        }
+        // Skip the first frames while exposure settles.
+        for a in ["-vf", "select=gte(n\\,15)"] {
+            argv.push(a.clone())
+        }
+    }
+    for a in ["-frames:v", "1", "-update", "1", "-q:v", "2", file.clone()] {
+        argv.push(a.clone())
+    }
+    let (ok, text) = run_quiet(argv)
+    if !ok || file_size(file) == 0 {
+        return "snapshot failed: ${text}"
+    }
+    s.last_item = file
+    ""
+}
+
+// Carries out what changed between `before` and `s`. On failure returns the
+// reason and puts the affected part of the model back.
+pub fn apply(before: kitty_studio.model.Studio, mut s: kitty_studio.model.Studio) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    watch_preview(mut s)
+    if s.preview_on && s.preview_pid == 0 {
+        // Opened while a recording without a feed holds the camera.
+        let why: str = if before.is_recording { "stop recording to open the preview" } else { open_preview(mut s) }
+        if !why.is_empty() {
+            s.preview_on = false
+            return why
+        }
+    }
+    if !s.preview_on && s.preview_pid != 0 {
+        close_preview(mut s)
+    }
+    let toggled: bool = s.is_recording != before.is_recording || (!s.pending_snapshot.is_empty() && !s.is_recording)
+    if s.preview_on && toggled {
+        // Hands the camera over; the window comes back right after.
+        close_preview(mut s)
+    }
+    let resized: bool = s.recording.max_resolution != before.recording.max_resolution || s.recording.max_fps != before.recording.max_fps
+    if s.feed.pid != 0 && ((s.is_recording != before.is_recording && !s.feed.hub) || (resized && !before.is_recording)) {
+        close_feed(mut s)
+        s.feed.retry_ms = 0
+    }
+    if s.background != before.background {
+        if s.background.original != before.background.original && !s.background.original.is_empty() {
+            let why = prepare_background(mut s)
+            if !why.is_empty() {
+                s.background = before.background.clone()
+                return why
+            }
+        }
+        if s.feed.hub && s.feed.pid != 0 && !write_control(s, before.is_recording && s.active.pid != 0) {
+            return "cannot reach the camera hub"
+        }
+    }
+    let why = run_changes(before, mut s)
+    if s.preview_on && s.preview_pid == 0 {
+        let preview_why = open_preview(mut s)
+        if !preview_why.is_empty() {
+            s.preview_on = false
+            return if why.is_empty() { preview_why } else { why }
+        }
+    }
+    why
+}
+
+fn run_changes(before: kitty_studio.model.Studio, mut s: kitty_studio.model.Studio) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if s.is_recording && !before.is_recording {
+        let why = kitty_studio.host.start(mut s)
+        if !why.is_empty() {
+            s.is_recording = false
+            s.active = kitty_studio.model.ActiveRecording {}
+            return why
+        }
+    }
+    if !s.is_recording && before.is_recording && s.active.pid != 0 {
+        let why = kitty_studio.host.stop(mut s)
+        if !why.is_empty() {
+            return why
+        }
+    }
+    if !s.pending_snapshot.is_empty() {
+        let name = s.pending_snapshot.clone()
+        s.pending_snapshot = ""
+        let why = kitty_studio.host.snapshot(mut s, name)
+        if !why.is_empty() {
+            return why
+        }
+    }
+    if s.camera != before.camera {
+        for d in s.devices {
+            if d.kind == .Camera && !d.node.is_empty() {
+                for (name, value) in kitty_studio.uvc.changed_values(before.camera, s.camera) {
+                    kitty_studio.uvc.set_control(d.node, name, value) catch {
+                        e => {
+                            s.camera = before.camera.clone()
+                            return kitty_studio.uvc.error_label(e)
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    ""
+}
+
+// Detects hardware and reads its current state into the model.
+pub fn attach(mut s: kitty_studio.model.Studio) -> str needs { std.sys.Fs, std.os.Libc } {
+    kitty_studio.devices.adopt(mut s, kitty_studio.devices.detect())
+    for d in s.devices {
+        if d.kind == .Camera && !d.node.is_empty() {
+            kitty_studio.uvc.load_settings(mut s, d.node) catch { e => return kitty_studio.uvc.error_label(e) }
+            return ""
+        }
+    }
+    ""
+}
+
+// The desktop window is a QML program next to this one.
+pub fn window_file() -> str needs { std.sys.Process, std.sys.Fs } {
+    let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return "" }
+    let dir = std.path.parent(exe) catch { NotFound => return "" }
+    let file = std.path.join(dir, "gui/Main.qml")
+    let module = std.path.join(dir, "gui/modules/KittyLive/libkittylive.so")
+    if (std.sys.Fs.exists(file) ?? false) && (std.sys.Fs.exists(module) ?? false) { file } else { "" }
+}
+
+pub fn open_window(file: str, port: u64) -> u64 needs { std.sys.Process } {
+    let (_, text) = run_quiet(["sh", "-c", LAUNCHER, "/dev/null", "${std.sys.Process.pid()}", "qml6", "-I", std.path.join(std.path.parent(file) ?? ".", "modules"), file.clone(), "--", "${port}"].to_vec())
+    std.num.parse_u64(text.trim()) catch { Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+pub fn window_open(pid: u64) -> bool needs { std.sys.Fs } {
+    let name = kitty_studio.usb.read_opt("/proc/${pid}/comm") ?? ""
+    // The launcher shell execs into qml, so accept both.
+    name.starts_with("qml") || name == "sh"
+}
+
+// Removes camera pictures left by a program that was killed while recording.
+pub fn sweep_frames() needs { std.sys.Fs, std.sys.Env } {
+    let dir = std.os.env("XDG_RUNTIME_DIR") catch { NotFound { .. } => return () }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return () }
+    for e in entries {
+        if e.name.starts_with("kitty-studio-frame-") {
+            let rest: str = e.name[19..].clone()
+            let dot = rest.find(".") catch { NotFound => rest.len() }
+            if !(std.sys.Fs.exists("/proc/${rest[0..dot]}") ?? true) {
+                remove_quiet(std.path.join(dir, e.name))
+            }
+        }
+    }
+}
+
+// Leaves nothing running: ends a recording properly and frees the hardware.
+pub fn finish(mut s: kitty_studio.model.Studio) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if s.active.pid != 0 {
+        let _ = kitty_studio.host.stop(mut s)
+        s.is_recording = false
+    }
+    s.script_playing = false
+    kitty_studio.voice.tick(mut s)
+    s.feed.wanted = false
+    tend_feed(mut s)
+}
+
+test "recorder command line follows the settings" {
+    let d = kitty_studio.model.Device { id: "c", name: "c", kind: .Camera, model: "c", serial: "", firmware: "", usb_speed: "", node: "/dev/video0" }
+    let rec = kitty_studio.model.RecordingSettings { codec: .HEVC, quality: .High, max_resolution: .P720, max_fps: 30 }
+    let line = std.text.join(record_args(d, rec, "a b.mp4"), " ")
+    assert line.contains("-input_format mjpeg -video_size 1280x720 -framerate 30 -i /dev/video0")
+    assert line.contains("libx265") && line.contains("-crf 20") && !line.contains("pulse")
+    assert record_args(d, rec, "a b.mp4").contains("a b.mp4")
+}
+
+test "df output parsing" {
+    let got = parse_df("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 308532224 18339000 274438144 7% /home\n") ?? (0, 0)
+    assert got == (268006, 7)
+    assert parse_df("nothing").is_none()
+}
+
+test "preview reads the camera, or the recorder while it records" {
+    let d = kitty_studio.model.Device { id: "c", name: "c", kind: .Camera, model: "c", serial: "", firmware: "", usb_speed: "", node: "/dev/video0" }
+    let rec = kitty_studio.model.RecordingSettings.new()
+    assert std.text.join(preview_args(d, rec, false), " ").ends_with("-i /dev/video0")
+    assert std.text.join(preview_args(d, rec, true), " ").ends_with("-i udp://127.0.0.1:27185")
+}
+
+test "microphones exclude monitors and unnamed sources" {
+    let got = parse_sources("[{\"index\":1,\"name\":\"out.monitor\",\"description\":\"Monitor of X\",\"monitor_source\":\"out\"},{\"name\":\"mic\",\"description\":\"Desk Mic\",\"monitor_source\":\"\"}]")
+    assert got.len() == 1 && got[0].id == "mic" && got[0].name == "Desk Mic"
+    assert parse_sources("nope").is_empty()
+}
+
+test "sound is recorded in step with the camera" {
+    let d = kitty_studio.model.Device { id: "c", name: "c", kind: .Camera, model: "c", serial: "", firmware: "", usb_speed: "", node: "/dev/video0" }
+    let line = std.text.join(record_args(d, kitty_studio.model.RecordingSettings { audio_source: "mic" }, "a.mp4"), " ")
+    assert line.contains("-ts mono2abs -f v4l2") && line.contains("-isync 0 -f pulse -i mic")
+    assert !std.text.join(record_args(d, kitty_studio.model.RecordingSettings.new(), "a.mp4"), " ").contains("mono2abs")
+}
+
+test "hub control and recorder command line" {
+    let b = kitty_studio.model.Background { effect: .Blur, strength: 70 }
+    assert control_text(b, "") == "effect blur\nstrength 70\n"
+    assert control_text(kitty_studio.model.Background { effect: .Image, image: "/a b.jpg" }, "/x.fifo") == "effect image\nstrength 50\nimage /a b.jpg\nrecord /x.fifo\n"
+    // No picture chosen yet: nothing to show.
+    assert control_text(kitty_studio.model.Background { effect: .Image }, "").contains("effect none")
+    let line = std.text.join(hub_record_args("/x.fifo", kitty_studio.model.RecordingSettings { audio_source: "mic" }, "a.mp4"), " ")
+    assert line.contains("-f mpjpeg -i /x.fifo -isync 0 -f pulse -i mic") && line.ends_with(" a.mp4")
+}

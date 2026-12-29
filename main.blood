@@ -1,0 +1,12 @@
+namespace kitty_studio.main
+
+// kitty-studio, an Elgato Studio replica (Blood). Text UI mirroring the original SwiftUI
+// layout: sidebar (Elgato devices / Tools), preview + recording bar, and
+// the inspector for the selected device kind. State is seeded with mock
+// devices, like the original's MockCameraController.
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        kitty_studio.app.run()?
+    }
+}

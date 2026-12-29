@@ -1,0 +1,355 @@
+namespace kitty_studio.uvc
+
+// Real camera controls on Linux through V4L2 ioctls (the kernel's uvcvideo
+// driver), replacing the AVFoundation/EGAVDS path of the original. The
+// kernel ABI is decoded by pure functions so it is testable without a camera.
+
+// _IOR('V', 0, v4l2_capability), _IOWR('V', 27/28, v4l2_control) and
+// _IOWR('V', 36, v4l2_queryctrl).
+pub const VIDIOC_QUERYCAP: u64 = 0x80685600
+pub const VIDIOC_G_CTRL: u64 = 0xC008561B
+pub const VIDIOC_S_CTRL: u64 = 0xC008561C
+pub const VIDIOC_QUERYCTRL: u64 = 0xC0445624
+pub const NEXT_CTRL: u32 = 0x80000000
+pub const CAP_VIDEO_CAPTURE: u32 = 1
+
+@derive(Eq, Show)
+pub struct Control {
+    pub id: u32,
+    pub kind: u32,
+    pub name: str,
+    pub min: i64,
+    pub max: i64,
+    pub step: i64,
+    pub default_value: i64,
+    pub flags: u32,
+}
+
+@derive(Eq, Show)
+pub enum UvcError {
+    NoCamera,
+    OpenFailed(str),
+    NoSuchControl(str),
+    ReadOnly(str),
+    Inactive(str),
+    OutOfRange(str),
+    Refused(str),
+}
+
+fn signed(x: u32) -> i64 {
+    let v: i64 = x.to_i64()
+    if v >= 2147483648 { v - 4294967296 } else { v }
+}
+
+fn unsigned(v: i64) -> u32 {
+    if v < 0 { (v + 4294967296).to_u32() } else { v.to_u32() }
+}
+
+fn c_string(raw: std.os.SockValue, from: u64, max: u64) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in from..from + max {
+        if raw.bytes[i] == 0 {
+            break
+        }
+        out.push(raw.bytes[i])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn decode_control(raw: std.os.SockValue) -> Control {
+    Control {
+        id: raw.load_u32_le(0),
+        kind: raw.load_u32_le(4),
+        name: control_key(c_string(raw, 8, 32)),
+        min: signed(raw.load_u32_le(40)),
+        max: signed(raw.load_u32_le(44)),
+        step: signed(raw.load_u32_le(48)),
+        default_value: signed(raw.load_u32_le(52)),
+        flags: raw.load_u32_le(56),
+    }
+}
+
+// "White Balance, Automatic" -> "white_balance_automatic", as v4l2-ctl does.
+pub fn control_key(label: str) -> str {
+    let out: str = ""
+    let gap: bool = false
+    for b in std.bytes.of_str(std.text.ascii_lower_str(label)) {
+        if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+            if gap && !out.is_empty() {
+                out.push("_")
+            }
+            gap = false
+            out.push_byte(b)
+        } else {
+            gap = true
+        }
+    }
+    out
+}
+
+// Integer, boolean and menu controls carry a plain 32-bit value.
+fn is_plain(kind: u32) -> bool {
+    kind >= 1 && kind <= 3
+}
+
+// Checks a write against what the driver advertised. Flags: 1 disabled,
+// 4 read only, 16 inactive (owned by an automatic mode).
+pub fn validate(c: Control, value: i64) -> () fails { UvcError } {
+    if (c.flags & 5) != 0 {
+        fail .ReadOnly(c.name.clone())
+    }
+    if (c.flags & 16) != 0 {
+        fail .Inactive(c.name.clone())
+    }
+    let step: i64 = if c.step < 1 { 1 } else { c.step }
+    if value < c.min || value > c.max || (value - c.min) % step != 0 {
+        fail .OutOfRange("${c.name}: ${c.min}..${c.max} step ${step}")
+    }
+}
+
+pub fn error_label(e: UvcError) -> str {
+    match e {
+        .NoCamera => "no Elgato camera found under /dev/video*",
+        .OpenFailed(path) => "cannot open ${path}",
+        .NoSuchControl(name) => "the camera has no control named ${name}",
+        .ReadOnly(name) => "${name} is read only",
+        .Inactive(name) => "${name} is inactive: turn off its automatic mode first",
+        .OutOfRange(what) => "value out of range (${what})",
+        .Refused(name) => "the driver refused ${name}",
+    }
+}
+
+fn open_device(path: str) -> std.os.Fd needs { std.os.Libc } fails { UvcError } {
+    // O_RDWR | O_NONBLOCK
+    std.os.open(path, 2050, 0) catch { std.os.Errno { .. } => fail .OpenFailed(path.clone()) }
+}
+
+// Card name when `path` is a video capture node, "" otherwise (UVC cameras
+// also expose a metadata node).
+pub fn capture_card(path: str) -> str needs { std.os.Libc } {
+    let fd = std.os.open(path, 2050, 0) catch { std.os.Errno { .. } => return "" }
+    defer std.os.close_quiet(move fd)
+    let raw = std.os.SockValue { bytes: [0u8; 128] }
+    std.os.Libc.ioctl(fd.borrow().raw_fd(), VIDIOC_QUERYCAP, mut raw) catch { std.os.Errno { .. } => return "" }
+    if (raw.load_u32_le(88) & CAP_VIDEO_CAPTURE) == 0 {
+        return ""
+    }
+    c_string(raw, 16, 32)
+}
+
+pub fn find_camera() -> str needs { std.os.Libc, std.sys.Fs } fails { UvcError } {
+    for path in kitty_studio.usb.list_video_devices("/dev") {
+        let card = kitty_studio.uvc.capture_card(path)
+        if card.contains("Elgato") || card.contains("Facecam") || card.contains("Cam Link") {
+            return path.clone()
+        }
+    }
+    fail .NoCamera
+}
+
+fn read_controls(fd: std.os.Fd) -> Vec<Control> needs { std.os.Libc } {
+    let out: Vec<Control> = Vec.new()
+    let last: u32 = 0
+    loop (i: u64 = 0) {
+        if i >= 256 {
+            break out
+        }
+        let raw = std.os.SockValue { bytes: [0u8; 128] }
+        raw.put_u32_le(0, last | NEXT_CTRL)
+        // EINVAL marks the end of the list.
+        std.os.Libc.ioctl(fd.borrow().raw_fd(), VIDIOC_QUERYCTRL, mut raw) catch { std.os.Errno { .. } => return out }
+        let c = decode_control(raw)
+        last = c.id
+        if is_plain(c.kind) && (c.flags & 1) == 0 {
+            out.push(c)
+        }
+        continue(i + 1)
+    }
+}
+
+fn read_value(fd: std.os.Fd, c: Control) -> i64 needs { std.os.Libc } fails { UvcError } {
+    let raw = std.os.SockValue { bytes: [0u8; 128] }
+    raw.put_u32_le(0, c.id)
+    std.os.Libc.ioctl(fd.borrow().raw_fd(), VIDIOC_G_CTRL, mut raw) catch { std.os.Errno { .. } => fail .Refused(c.name.clone()) }
+    signed(raw.load_u32_le(4))
+}
+
+pub fn list_controls(path: str) -> Vec<(Control, i64)> needs { std.os.Libc } fails { UvcError } {
+    let fd = kitty_studio.uvc.open_device(path)?
+    defer std.os.close_quiet(move fd)
+    let out: Vec<(Control, i64)> = Vec.new()
+    for c in move kitty_studio.uvc.read_controls(fd) {
+        let value = kitty_studio.uvc.read_value(fd, c)?
+        out.push((c, value))
+    }
+    out
+}
+
+// Writes one control and returns the value the camera reports afterwards.
+pub fn set_control(path: str, name: str, value: i64) -> i64 needs { std.os.Libc } fails { UvcError } {
+    let fd = kitty_studio.uvc.open_device(path)?
+    defer std.os.close_quiet(move fd)
+    for c in kitty_studio.uvc.read_controls(fd) {
+        if c.name == name {
+            validate(c, value)?
+            let raw = std.os.SockValue { bytes: [0u8; 128] }
+            raw.put_u32_le(0, c.id)
+            raw.put_u32_le(4, unsigned(value))
+            std.os.Libc.ioctl(fd.borrow().raw_fd(), VIDIOC_S_CTRL, mut raw) catch { std.os.Errno { .. } => fail .Refused(c.name.clone()) }
+            return kitty_studio.uvc.read_value(fd, c)?
+        }
+    }
+    fail .NoSuchControl(name.clone())
+}
+
+// Camera settings as driver values. Pan and tilt are degrees in the model and
+// arc seconds in V4L2; a lock turns the matching automatic mode off, which
+// freezes the current value.
+pub fn driver_values(cam: kitty_studio.model.CameraSettings) -> Vec<(str, i64)> {
+    [
+        ("zoom_absolute", cam.zoom),
+        ("pan_absolute", cam.pan * 3600),
+        ("tilt_absolute", cam.tilt * 3600),
+        ("auto_exposure", if cam.auto_exposure && !cam.exposure_locked { 3 } else { 1 }),
+        ("white_balance_automatic", if cam.auto_white_balance { 1 } else { 0 }),
+        ("brightness", cam.brightness),
+        ("contrast", cam.contrast),
+        ("saturation", cam.saturation),
+        ("sharpness", cam.sharpness),
+    ].to_vec()
+}
+
+// Settings that differ between two states, in the order to write them.
+pub fn changed_values(before: kitty_studio.model.CameraSettings, after: kitty_studio.model.CameraSettings) -> Vec<(str, i64)> {
+    let old = driver_values(before)
+    let out: Vec<(str, i64)> = Vec.new()
+    let i: u64 = 0
+    for (name, value) in driver_values(after) {
+        if old[i].1 != value {
+            out.push((name.clone(), value))
+        }
+        i += 1
+    }
+    out
+}
+
+// Copies what the connected camera reports into the model.
+pub fn load_settings(mut s: kitty_studio.model.Studio, path: str) -> () needs { std.os.Libc } fails { UvcError } {
+    s.camera_has_focus = false
+    s.camera.auto_focus = false
+    s.camera_ranges = Vec.new()
+    for (c, value) in kitty_studio.uvc.list_controls(path)? {
+        s.camera_ranges.push(kitty_studio.model.ControlRange { name: c.name.clone(), min: c.min, max: c.max })
+        match c.name {
+            "zoom_absolute" => { s.camera.zoom = value }
+            "pan_absolute" => { s.camera.pan = value / 3600 }
+            "tilt_absolute" => { s.camera.tilt = value / 3600 }
+            "auto_exposure" => {
+                s.camera.auto_exposure = true
+                s.camera.exposure_locked = value == 1
+            }
+            "white_balance_automatic" => { s.camera.auto_white_balance = value != 0 }
+            "white_balance_temperature" => { s.camera.temperature = value }
+            "brightness" => { s.camera.brightness = value }
+            "contrast" => { s.camera.contrast = value }
+            "saturation" => { s.camera.saturation = value }
+            "sharpness" => { s.camera.sharpness = value }
+            "power_line_frequency" => {
+                s.camera.anti_flicker = match value {
+                    1 => .Hz50,
+                    2 => .Hz60,
+                    _ => .Off,
+                }
+            }
+            "focus_absolute" => { s.camera_has_focus = true }
+            "focus_automatic_continuous" => { s.camera.auto_focus = value != 0 }
+            _ => (),
+        }
+    }
+}
+
+fn describe(c: Control, value: i64) -> str {
+    let note: str = if (c.flags & 16) != 0 { " [inactive]" } else { "" }
+    "${c.name} = ${value} (${c.min}..${c.max} step ${c.step}, default ${c.default_value})${note}\n"
+}
+
+fn run_command(args: Vec<str>) -> str needs { std.os.Libc, std.sys.Fs } fails { UvcError } {
+    let action = args.get_cloned(1) ?? "list"
+    let path_at: u64 = match action {
+        "set" => 4,
+        "get" => 3,
+        _ => 2,
+    }
+    let path: str = match args.get_cloned(path_at) {
+        .Some(p) => p,
+        .None => kitty_studio.uvc.find_camera()?,
+    }
+    let name = args.get_cloned(2) ?? ""
+    match action {
+        "list" => {
+            let out: str = "${path}: ${kitty_studio.uvc.capture_card(path)}\n"
+            for (c, value) in kitty_studio.uvc.list_controls(path)? {
+                out.push(describe(c, value))
+            }
+            out
+        }
+        "get" => {
+            for (c, value) in kitty_studio.uvc.list_controls(path)? {
+                if c.name == name {
+                    return describe(c, value)
+                }
+            }
+            fail .NoSuchControl(name)
+        }
+        "set" => {
+            let raw = args.get_cloned(3) ?? ""
+            let value = std.num.parse_i64(raw) catch { Malformed { .. } | std.Overflow { .. } => fail .OutOfRange("\"${raw}\" is not a number") }
+            let now = kitty_studio.uvc.set_control(path, name, value)?
+            "${name} = ${now}\n"
+        }
+        _ => "usage: uvc [list | get NAME | set NAME VALUE] [/dev/videoN]\n",
+    }
+}
+
+pub fn command(args: Vec<str>) -> (str, u8) needs { std.os.Libc, std.sys.Fs } {
+    let text = kitty_studio.uvc.run_command(args) catch { e => return ("uvc: ${error_label(e)}\n", 1) }
+    (text, 0)
+}
+
+test "queryctrl reply decodes with signed ranges" {
+    let raw = std.os.SockValue { bytes: [0u8; 128] }
+    raw.put_u32_le(0, 0x009a0908)
+    raw.put_u32_le(4, 1)
+    let label = std.bytes.of_str("Pan, Absolute")
+    for i in 0..label.len() {
+        raw.bytes[8 + i] = label[i]
+    }
+    raw.put_u32_le(40, unsigned(-5184000))
+    raw.put_u32_le(44, 5184000)
+    raw.put_u32_le(48, 3600)
+    let c = decode_control(raw)
+    assert c.name == "pan_absolute" && c.min == -5184000 && c.max == 5184000 && c.step == 3600
+}
+
+test "control writes are validated against the advertised range" {
+    let c = Control { id: 1, kind: 1, name: "zoom", min: 100, max: 400, step: 10, default_value: 100, flags: 0 }
+    validate(c, 110)?
+    for bad in [90i64, 410, 105] {
+        let refused: bool = false
+        try { validate(c, bad)? } catch { UvcError.OutOfRange(_) => { refused = true }, _ => ? }
+        assert refused
+    }
+    let auto = Control { flags: 16, ..c }
+    let inactive: bool = false
+    try { validate(auto, 110)? } catch { UvcError.Inactive(_) => { inactive = true }, _ => ? }
+    assert inactive
+}
+
+test "only changed camera settings are written" {
+    let before = kitty_studio.model.CameraSettings.new()
+    let after = before.clone()
+    assert changed_values(before, after).is_empty()
+    after.exposure_locked = true
+    after.pan = -10
+    assert changed_values(before, after) == [("pan_absolute", -36000i64), ("auto_exposure", 1i64)].to_vec()
+}

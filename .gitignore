@@ -1,0 +1,22 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/kitty_studio
+/kitty-studio
+/gui/modules/
+
+# Personal data and local builds
+/kitty-studio-library/
+/kitty-studio-settings.json
+/kitty-studio-scripts.json
+/Recordings/
+
+# Local research notes and tooling
+/evidence/
+/.agents/
+/ANALYSIS.md

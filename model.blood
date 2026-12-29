@@ -1,0 +1,1057 @@
+namespace kitty_studio.model
+
+// Domain model reconstructed from REA evidence on Elgato Studio 2.1.0 (2482):
+// en.lproj strings (922 entries), Info.plist, bundles and Swift symbol/file
+// names in the universal Mach-O. Slider units are the app's -100..100 style
+// values unless a field says otherwise.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DeviceKind { CaptureCard, Camera, Prompter, VirtualPrompter }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Theme { Dark, Light, System }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum UpdateChannel { Stable, Beta, Alpha }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Codec { H264, HEVC }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VideoQuality { Low, Standard, High, Maximum }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Resolution { P720, P1080, P1440, P2160 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FilenameScheme { DateTime, Counter }
+
+@derive(Copy, Eq, Show)
+pub enum AudioInputSource { Hdmi, Analog, None }
+
+@derive(Copy, Eq, Show)
+pub enum ColorRange { Auto, Expand, Shrink }
+
+@derive(Copy, Eq, Show)
+pub enum EdidMode { Merged, Display, Internal }
+
+@derive(Copy, Eq, Show)
+pub enum VrrMode { Auto, On, Off }
+
+@derive(Copy, Eq, Show)
+pub enum MeteringMode { CenterWeighted, Center, Average, Spot }
+
+@derive(Copy, Eq, Show)
+pub enum NoiseReduction { Off, Light, Medium, High }
+
+@derive(Copy, Eq, Show)
+pub enum AntiFlicker { Off, Hz50, Hz60 }
+
+@derive(Copy, Eq, Show)
+pub enum DynamicRange { Standard, Wide, High }
+
+@derive(Copy, Eq, Show)
+pub enum LedMode { AlwaysOff, OnWhenInUse, AlwaysOn }
+
+@derive(Copy, Eq, Show)
+pub enum LowLightMode { Off, Below720p, Below1080p }
+
+@derive(Copy, Eq, Show)
+pub enum ScrollMode { Constant, VoiceSync }
+
+@derive(Copy, Eq, Show)
+pub enum PrompterMode { Script, Chat, Display }
+
+@derive(Copy, Eq, Show)
+pub enum ChatPlatform { Twitch, YouTube, Kick }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BlockKind { Paragraph, Heading1, Heading2, Heading3, Quote, BulletList, NumberedList, CodeBlock, Divider, Table }
+
+@derive(Copy, Eq, Show)
+pub enum ScriptSortKey { Name, DateCreated, DateModified, Location }
+
+@derive(Copy, Eq, Show)
+pub enum SortOrder { Ascending, Descending }
+
+@derive(Eq, Show)
+pub enum StudioError {
+    NoDevice,
+    DuplicateDevice,
+    NoSuchScript,
+    NoSuchPreset,
+    AlreadyRecording,
+    NotRecording,
+    StorageFull,
+    InvalidFilenamePrefix,
+    DuplicateShortcut,
+    ShortcutConflict(str),
+    InvalidValue,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CaptureSettings {
+    pub audio_input: AudioInputSource = .Hdmi,
+    pub color_range: ColorRange = .Auto,
+    pub edid_mode: EdidMode = .Merged,
+    pub vrr_mode: VrrMode = .Auto,
+    pub hdr_tonemapping: bool = true,
+    pub usb10g_mode: bool = false,
+    pub brightness: i64 = 0,
+    pub contrast: i64 = 0,
+    pub saturation: i64 = 0,
+    pub audio_gain: i64 = 0,
+}
+
+pub fn CaptureSettings.new() -> CaptureSettings {
+    CaptureSettings {}
+}
+
+@derive(Eq, Show)
+pub struct CameraSettings {
+    pub zoom: i64 = 100,
+    pub pan: i64 = 0,
+    pub tilt: i64 = 0,
+    pub auto_exposure: bool = true,
+    pub exposure_locked: bool = false,
+    pub metering: MeteringMode = .CenterWeighted,
+    pub exposure_compensation: i64 = 0,
+    pub shutter_speed: i64 = 0,
+    pub iso: i64 = 0,
+    pub auto_white_balance: bool = true,
+    pub temperature: i64 = 0,
+    pub tint: i64 = 0,
+    pub vibrancy: i64 = 0,
+    pub contrast: i64 = 0,
+    pub saturation: i64 = 0,
+    pub brightness: i64 = 0,
+    pub sharpness: i64 = 0,
+    pub noise_reduction: NoiseReduction = .Medium,
+    pub auto_focus: bool = true,
+    pub focus_locked: bool = false,
+    pub focus_distance: i64 = 50,
+    pub anti_flicker: AntiFlicker = .Off,
+    pub dynamic_range: DynamicRange = .Standard,
+    pub status_led: LedMode = .OnWhenInUse,
+    pub led_brightness: i64 = 80,
+    pub low_light_mode: LowLightMode = .Off,
+}
+
+pub fn CameraSettings.new() -> CameraSettings {
+    CameraSettings {}
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FramingPreset {
+    pub name: str,
+    pub zoom: i64,
+    pub pan: i64,
+    pub tilt: i64,
+}
+
+@derive(Eq, Show)
+pub struct FocusPreset {
+    pub name: str,
+    pub distance: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Device {
+    pub id: str,
+    pub name: str,
+    pub kind: DeviceKind,
+    pub model: str,
+    pub serial: str,
+    pub firmware: str,
+    pub usb_speed: str,
+    // /dev/videoN of a connected device; empty for demo and virtual ones.
+    pub node: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RecordingSettings {
+    pub codec: Codec = .H264,
+    pub quality: VideoQuality = .Standard,
+    pub save_path: str = "Recordings",
+    pub max_resolution: Resolution = .P1080,
+    pub max_fps: u64 = 60,
+    pub filename_scheme: FilenameScheme = .DateTime,
+    pub filename_prefix: str = "kitty-studio",
+    // PulseAudio/PipeWire source to record, or "default"; "" records no sound.
+    pub audio_source: str = "",
+}
+
+pub fn RecordingSettings.new() -> RecordingSettings {
+    RecordingSettings {}
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BackgroundEffect { None, Blur, Image }
+
+// What is shown behind the person, in the window, photos and recordings.
+@derive(Eq, Show, std.Json)
+pub struct Background {
+    pub effect: BackgroundEffect = .None,
+    // Blur strength, 0 to 100.
+    pub strength: i64 = 50,
+    // The picture the user chose, and the copy sized for the camera.
+    pub original: str = "",
+    pub image: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    pub theme: Theme = .System,
+    pub start_at_login: bool = false,
+    pub auto_update: bool = true,
+    pub update_channel: UpdateChannel = .Stable,
+    pub recording: RecordingSettings = RecordingSettings {},
+    pub voice_language: str = "",
+    pub voice_source: str = "",
+    pub background: Background = Background {},
+}
+
+pub fn Settings.new() -> Settings {
+    Settings {}
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptBlock {
+    pub kind: BlockKind,
+    pub text: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PrompterScript {
+    pub id: str,
+    pub name: str,
+    pub blocks: Vec<ScriptBlock>,
+    pub favorite: bool,
+    pub created_at: u64,
+    pub modified_at: u64,
+    pub folder: str,
+    pub unsaved: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScrollSettings {
+    pub mode: ScrollMode = .Constant,
+    pub speed_lines_per_min: u64 = 12,
+    pub countdown_seconds: u64 = 3,
+    pub loop_script: bool = false,
+    pub smooth: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct ChatSettings {
+    pub platform: ChatPlatform = .Twitch,
+    pub channel: str = "",
+    pub show_timestamps: bool = true,
+    pub show_badges: bool = true,
+    pub alternating_background: bool = false,
+    pub third_party_emotes: bool = true,
+    pub seven_tv_emotes: bool = true,
+    pub bttv_emotes: bool = true,
+    pub ffz_emotes: bool = true,
+    pub animate_emotes: bool = true,
+    pub show_gifs: bool = true,
+}
+
+pub fn ChatSettings.new() -> ChatSettings {
+    ChatSettings {}
+}
+
+@derive(Eq, Show)
+pub struct ChatMessage {
+    pub platform: ChatPlatform,
+    pub author: str,
+    pub text: str,
+    pub emotes: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct ShortcutBinding {
+    pub device_id: str,
+    pub action: str,
+    pub combo: str,
+}
+
+// Video for the desktop window. The camera has one reader, so this program
+// owns it and streams to the window, whether or not it is recording.
+@derive(Eq, Show)
+pub struct Feed {
+    pub wanted: bool = false,
+    // Run by kitty-fx, which keeps the camera while recordings come and go and
+    // can change the background. Otherwise it is ffmpeg.
+    pub hub: bool = false,
+    pub pid: u64 = 0,
+    // Grows with every restart, so the window knows to reconnect.
+    pub id: u64 = 0,
+    // Newest full-size camera frame, kept in memory-backed storage.
+    pub frame: str = "",
+    pub error: str = "",
+    pub seen_ms: u64 = 0,
+    pub retry_ms: u64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Microphone {
+    pub id: str,
+    pub name: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControlRange {
+    pub name: str,
+    pub min: i64,
+    pub max: i64,
+}
+
+// In the order of the original's streamDeck.voiceSyncStatus strings.
+@derive(Copy, Eq, Show)
+pub enum VoiceStatus { PermissionRequired, SetupRequired, Ready, Error, NotLoaded, Loading }
+
+// Playback position and the speech listener process (`pid` 0: not running).
+@derive(Eq, Show)
+pub struct VoiceState {
+    pub status: VoiceStatus = .NotLoaded,
+    pub error: str = "",
+    pub heard: str = "",
+    // Words of the current script already read.
+    pub cursor: u64 = 0,
+    pub script: str = "",
+    // "" picks Spanish or English from the script.
+    pub language: str = "",
+    // PulseAudio source; "" is the default microphone.
+    pub source: str = "",
+    pub pid: u64 = 0,
+    pub file: str = "",
+    pub seq: u64 = 0,
+    pub listening_to: str = "",
+    pub last_ms: u64 = 0,
+}
+
+// What the recorder process is doing; `pid` 0 means none.
+@derive(Eq, Show)
+pub struct ActiveRecording {
+    pub pid: u64 = 0,
+    pub file: str = "",
+    pub started_ms: u64 = 0,
+    pub seconds: u64 = 0,
+    pub bytes: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct Studio {
+    pub devices: Vec<Device>,
+    pub selected_device: str,
+    pub capture: CaptureSettings,
+    pub camera: CameraSettings,
+    pub framing_presets: Vec<FramingPreset>,
+    pub focus_presets: Vec<FocusPreset>,
+    pub is_recording: bool,
+    pub preview_muted: bool,
+    pub preview_volume: u64,
+    pub hud_visible: bool,
+    pub recording: RecordingSettings,
+    pub scripts: Vec<PrompterScript>,
+    pub current_script: str,
+    pub scroll: ScrollSettings,
+    pub chat: ChatSettings,
+    pub prompter_mode: PrompterMode,
+    pub shortcuts: Vec<ShortcutBinding>,
+    pub scroll_line: u64,
+    pub preview_fullscreen: bool,
+    pub theme: Theme,
+    pub chat_log: Vec<ChatMessage>,
+    // Host facts the pure model cannot read itself: the caller refreshes
+    // `now_stamp` from the clock; `file_counter` numbers recordings/snapshots.
+    pub now_stamp: str,
+    pub file_counter: u64,
+    pub free_mb: u64,
+    pub used_disk_pct: u64,
+    pub active: ActiveRecording,
+    // Snapshot name waiting for the host layer to take it.
+    pub pending_snapshot: str,
+    pub last_item: str,
+    // Why the last recording ended by itself, "" if it did not.
+    pub record_error: str,
+    pub camera_has_focus: bool,
+    pub script_playing: bool,
+    pub voice: VoiceState,
+    // Live preview window: wanted, and its process.
+    pub preview_on: bool,
+    pub preview_pid: u64,
+    pub feed: Feed,
+    pub background: Background,
+    pub camera_ranges: Vec<ControlRange>,
+    // A script changed and the library on disk is behind.
+    pub library_changed: bool,
+    pub microphones: Vec<Microphone>,
+}
+
+pub fn Studio.new() -> Studio {
+    Studio {
+        devices: Vec.new(),
+        selected_device: "",
+        capture: CaptureSettings.new(),
+        camera: CameraSettings.new(),
+        framing_presets: Vec.new(),
+        focus_presets: Vec.new(),
+        is_recording: false,
+        preview_muted: false,
+        preview_volume: 80,
+        hud_visible: true,
+        recording: RecordingSettings.new(),
+        scripts: Vec.new(),
+        current_script: "",
+        scroll: ScrollSettings {},
+        chat: ChatSettings.new(),
+        prompter_mode: .Script,
+        shortcuts: Vec.new(),
+        scroll_line: 0,
+        preview_fullscreen: false,
+        theme: .System,
+        chat_log: Vec.new(),
+        now_stamp: "1970-01-01-000000",
+        file_counter: 1,
+        free_mb: 100000,
+        used_disk_pct: 0,
+        active: ActiveRecording {},
+        pending_snapshot: "",
+        last_item: "",
+        record_error: "",
+        camera_has_focus: true,
+        script_playing: false,
+        voice: VoiceState {},
+        preview_on: false,
+        preview_pid: 0,
+        feed: Feed {},
+        background: Background {},
+        camera_ranges: Vec.new(),
+        library_changed: false,
+        microphones: Vec.new(),
+    }
+}
+
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn device_kind_label(kind: DeviceKind) -> str {
+    match kind {
+        .CaptureCard => "Game Capture",
+        .Camera => "Camera",
+        .Prompter => "Prompter",
+        .VirtualPrompter => "Virtual Prompter",
+    }
+}
+
+pub fn resolution_label(res: Resolution) -> str {
+    match res {
+        .P720 => "720p",
+        .P1080 => "1080p",
+        .P1440 => "1440p",
+        .P2160 => "2160p",
+    }
+}
+
+pub fn quality_label(q: VideoQuality) -> str {
+    match q {
+        .Low => "Low",
+        .Standard => "Standard",
+        .High => "High",
+        .Maximum => "Maximum",
+    }
+}
+
+pub fn codec_label(codec: Codec) -> str {
+    match codec {
+        .H264 => "H.264",
+        .HEVC => "H.265 (HEVC)",
+    }
+}
+
+// Nominal bitrates (Mbps) per quality tier at 1080p30, scaled by the
+// resolution and frame-rate factors below. The original app shows an
+// estimated "~ MB/min" figure and a numeric quality factor; the exact
+// constants are not observable in strings/plists, so they are documented
+// design choices here, kept deterministic for tests.
+pub fn estimated_mb_per_min(res: Resolution, fps: u64, q: VideoQuality) -> u64 {
+    let base_mbps: u64 = match q {
+        .Low => 8,
+        .Standard => 16,
+        .High => 32,
+        .Maximum => 64,
+    }
+    let res_pct: u64 = match res {
+        .P720 => 25,
+        .P1080 => 100,
+        .P1440 => 200,
+        .P2160 => 400,
+    }
+    let fps_safe: u64 = if fps == 0 { 30 } else { fps }
+    let fps_pct: u64 = fps_safe * 100 / 60
+    let mb: u64 = base_mbps * 60 / 8
+    mb * res_pct / 100 * fps_pct / 100
+}
+
+fn pad_counter(counter: u64) -> str {
+    if counter < 10 {
+        "000${counter}"
+    } else if counter < 100 {
+        "00${counter}"
+    } else if counter < 1000 {
+        "0${counter}"
+    } else {
+        "${counter}"
+    }
+}
+
+pub fn recording_filename(prefix: str, scheme: FilenameScheme, counter: u64, stamp: str) -> str fails { StudioError } {
+    if prefix.contains("/") {
+        fail .InvalidFilenamePrefix
+    }
+    let base: str = if prefix.is_empty() { "kitty-studio" } else { prefix }
+    match scheme {
+        .DateTime => "${base}-${stamp}",
+        .Counter => "${base}-${pad_counter(counter)}",
+    }
+}
+
+// The original stops a recording when storage is full and warns below
+// 300 MB free (Shared.strings: warning.diskStorageAlmostFull).
+pub fn Studio.start_recording(mut s: Studio, free_mb: u64, counter: u64, stamp: str) -> str fails { StudioError } {
+    if s.is_recording {
+        fail .AlreadyRecording
+    }
+    if free_mb < 300 {
+        fail .StorageFull
+    }
+    let name = recording_filename(s.recording.filename_prefix, s.recording.filename_scheme, counter, stamp)?
+    s.is_recording = true
+    name
+}
+
+pub fn Studio.stop_recording(mut s: Studio) -> () fails { StudioError } {
+    if !s.is_recording {
+        fail .NotRecording
+    }
+    s.is_recording = false
+}
+
+pub fn Studio.snapshot_filename(s: Studio, counter: u64, stamp: str) -> str fails { StudioError } {
+    let name = recording_filename(s.recording.filename_prefix, s.recording.filename_scheme, counter, stamp)?
+    "${name}-snapshot"
+}
+
+pub fn Studio.add_device(mut s: Studio, device: Device) -> () fails { StudioError } {
+    for d in s.devices {
+        if d.id == device.id {
+            fail .DuplicateDevice
+        }
+    }
+    if s.devices.is_empty() {
+        s.selected_device = device.id.clone()
+    }
+    s.devices.push(device.clone())
+}
+
+pub fn Studio.select_device(mut s: Studio, id: str) -> () fails { StudioError } {
+    for d in s.devices {
+        if d.id == id {
+            s.selected_device = id.clone()
+            return ()
+        }
+    }
+    fail .NoDevice
+}
+
+pub fn Studio.selected(s: Studio) -> Option<Device> {
+    let out: Option<Device> = .None
+    for d in s.devices {
+        if d.id == s.selected_device {
+            return .Some(d.clone())
+        }
+    }
+    out
+}
+
+pub fn Studio.rename_device(mut s: Studio, id: str, new_name: str) -> () fails { StudioError } {
+    for d in mut s.devices {
+        if d.id == id {
+            d.name = new_name.clone()
+            return ()
+        }
+    }
+    fail .NoDevice
+}
+
+pub fn normalize_combo(combo: str) -> str {
+    std.text.ascii_lower_str(combo.trim())
+}
+
+pub fn Studio.add_shortcut(mut s: Studio, binding: ShortcutBinding) -> () fails { StudioError } {
+    let combo = normalize_combo(binding.combo)
+    for b in s.shortcuts {
+        if b.device_id == binding.device_id && b.action == binding.action && normalize_combo(b.combo) == combo {
+            fail .DuplicateShortcut
+        }
+        if normalize_combo(b.combo) == combo && b.action != binding.action {
+            fail .ShortcutConflict(b.action.clone())
+        }
+    }
+    s.shortcuts.push(binding.clone())
+}
+
+pub fn Studio.shortcut_for(s: Studio, combo: str) -> Option<ShortcutBinding> {
+    let wanted = normalize_combo(combo)
+    for b in s.shortcuts {
+        if normalize_combo(b.combo) == wanted {
+            return .Some(b.clone())
+        }
+    }
+    .None
+}
+
+pub fn Studio.add_framing_preset(mut s: Studio, name: str) -> () {
+    s.framing_presets.push(FramingPreset { name: name.clone(), zoom: s.camera.zoom, pan: s.camera.pan, tilt: s.camera.tilt })
+}
+
+pub fn Studio.apply_framing_preset(mut s: Studio, name: str) -> () fails { StudioError } {
+    for p in s.framing_presets {
+        if p.name == name {
+            s.camera.zoom = p.zoom
+            s.camera.pan = p.pan
+            s.camera.tilt = p.tilt
+            return ()
+        }
+    }
+    fail .NoSuchPreset
+}
+
+pub fn Studio.add_focus_preset(mut s: Studio, name: str) -> () {
+    s.focus_presets.push(FocusPreset { name: name.clone(), distance: s.camera.focus_distance })
+}
+
+pub fn Studio.apply_focus_preset(mut s: Studio, name: str) -> () fails { StudioError } {
+    for p in s.focus_presets {
+        if p.name == name {
+            s.camera.focus_distance = p.distance
+            return ()
+        }
+    }
+    fail .NoSuchPreset
+}
+
+pub fn Studio.factory_reset_camera(mut s: Studio) {
+    s.camera = CameraSettings.new()
+}
+
+// Camera HUD badges observed in strings: AE / AF / AWB (omitted when locked).
+pub fn hud_badges(cam: CameraSettings) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if cam.auto_exposure && !cam.exposure_locked {
+        out.push("AE")
+    }
+    if cam.auto_focus && !cam.focus_locked {
+        out.push("AF")
+    }
+    if cam.auto_white_balance {
+        out.push("AWB")
+    }
+    out
+}
+
+pub fn ScriptBlock.new(kind: BlockKind, text: str) -> ScriptBlock {
+    ScriptBlock { kind, text: text.clone() }
+}
+
+pub fn PrompterScript.word_count(s: PrompterScript) -> u64 {
+    let total: u64 = 0
+    for b in s.blocks {
+        let flat = b.text.replace("\n", " ").replace("\t", " ")
+        for w in flat.split(" ") {
+            if !w.trim().is_empty() {
+                total += 1
+            }
+        }
+    }
+    total
+}
+
+pub fn PrompterScript.char_count(s: PrompterScript) -> u64 {
+    let total: u64 = 0
+    for b in s.blocks {
+        for _c in b.text.chars() {
+            total += 1
+        }
+    }
+    total
+}
+
+// 200 words per minute reading estimate; 0 words reads as "< 1 min".
+pub fn PrompterScript.reading_time_minutes(s: PrompterScript) -> u64 {
+    let words = s.word_count()
+    if words == 0 {
+        0
+    } else {
+        (words + 199) / 200
+    }
+}
+
+pub fn PrompterScript.outline(s: PrompterScript) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = Vec.new()
+    for b in s.blocks {
+        match b.kind {
+            .Heading1 => out.push((1, b.text.clone())),
+            .Heading2 => out.push((2, b.text.clone())),
+            .Heading3 => out.push((3, b.text.clone())),
+            _ => (),
+        }
+    }
+    out
+}
+
+pub fn Studio.add_script(mut s: Studio, script: PrompterScript) -> () {
+    s.scripts.push(script.clone())
+    if s.current_script.is_empty() {
+        s.current_script = script.id.clone()
+    }
+}
+
+pub fn Studio.script_name(s: Studio, id: str) -> str {
+    for sc in s.scripts {
+        if sc.id == id {
+            return sc.name.clone()
+        }
+    }
+    ""
+}
+
+pub fn Studio.toggle_favorite(mut s: Studio, id: str) -> () fails { StudioError } {
+    for sc in mut s.scripts {
+        if sc.id == id {
+            sc.favorite = !sc.favorite
+            return ()
+        }
+    }
+    fail .NoSuchScript
+}
+
+pub fn Studio.delete_script(mut s: Studio, id: str) -> PrompterScript fails { StudioError } {
+    let removed: Option<PrompterScript> = .None
+    let kept: Vec<PrompterScript> = Vec.new()
+    for sc in s.scripts {
+        if sc.id == id {
+            removed = .Some(sc.clone())
+        } else {
+            kept.push(sc.clone())
+        }
+    }
+    let found = removed ?? fail .NoSuchScript
+    s.scripts = kept
+    if s.current_script == id {
+        s.current_script = ""
+    }
+    found
+}
+
+pub fn Studio.search_scripts(s: Studio, query: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let q = std.text.ascii_lower_str(query.trim())
+    for sc in s.scripts {
+        if q.is_empty() || std.text.ascii_lower_str(sc.name).contains(q) {
+            out.push(sc.id.clone())
+        }
+    }
+    out
+}
+
+fn script_before(a: PrompterScript, b: PrompterScript, key: ScriptSortKey) -> bool {
+    match key {
+        .Name => {
+            let an = std.text.ascii_lower_str(a.name)
+            let bn = std.text.ascii_lower_str(b.name)
+            if an == bn { a.id < b.id } else { an < bn }
+        }
+        .DateCreated => {
+            if a.created_at == b.created_at { a.id < b.id } else { a.created_at < b.created_at }
+        }
+        .DateModified => {
+            if a.modified_at == b.modified_at { a.id < b.id } else { a.modified_at < b.modified_at }
+        }
+        .Location => {
+            if a.folder == b.folder { a.id < b.id } else { a.folder < b.folder }
+        }
+    }
+}
+
+pub fn sorted_scripts(scripts: Vec<PrompterScript>, key: ScriptSortKey, order: SortOrder) -> Vec<PrompterScript> {
+    let out: Vec<PrompterScript> = Vec.new()
+    let used: Vec<bool> = Vec.filled(scripts.len(), false)
+    for _pass in 0..scripts.len() {
+        let best: u64 = 0
+        let have_best: bool = false
+        for i in 0..scripts.len() {
+            if !used[i] {
+                if !have_best {
+                    best = i
+                    have_best = true
+                } else {
+                    let cand = scripts.get_cloned(i) ?? scripts.get_cloned(best) ?? PrompterScript { id: "", name: "", blocks: Vec.new(), favorite: false, created_at: 0, modified_at: 0, folder: "", unsaved: false }
+                    let cur = scripts.get_cloned(best) ?? PrompterScript { id: "", name: "", blocks: Vec.new(), favorite: false, created_at: 0, modified_at: 0, folder: "", unsaved: false }
+                    let take: bool = match order {
+                        .Ascending => script_before(cand, cur, key),
+                        .Descending => script_before(cur, cand, key),
+                    }
+                    if take {
+                        best = i
+                    }
+                }
+            }
+        }
+        used[best] = true
+        let picked = scripts.get_cloned(best) ?? PrompterScript { id: "", name: "", blocks: Vec.new(), favorite: false, created_at: 0, modified_at: 0, folder: "", unsaved: false }
+        out.push(picked)
+    }
+    out
+}
+
+pub fn Studio.set_prompter_mode(mut s: Studio, mode: PrompterMode) {
+    s.prompter_mode = mode
+}
+
+fn Studio.current_block_count(s: Studio) -> u64 {
+    for sc in s.scripts {
+        if sc.id == s.current_script {
+            return sc.blocks.len()
+        }
+    }
+    0
+}
+
+// scroll_line is the current block index of the presented script.
+pub fn Studio.jump_to_start(mut s: Studio) {
+    s.scroll_line = 0
+}
+
+pub fn Studio.jump_by_lines(mut s: Studio, delta: i64) -> u64 {
+    let total = s.current_block_count()
+    if total == 0 {
+        s.scroll_line = 0
+        return 0
+    }
+    // Bound both operands first: a remote caller controls `delta`, and an
+    // i64 overflow would trap.
+    let span: i64 = total.to_i64()
+    let current: i64 = clamp_i64(s.scroll_line.to_i64(), 0, span - 1)
+    let next: i64 = clamp_i64(current + clamp_i64(delta, -span, span), 0, span - 1)
+    s.scroll_line = next.to_u64()
+    s.scroll_line
+}
+
+pub fn Studio.glide_by_lines(mut s: Studio, lines: u64) -> u64 {
+    s.jump_by_lines(lines.to_i64())
+}
+
+pub fn Studio.jump_to_next_paragraph(mut s: Studio) -> u64 {
+    s.jump_by_lines(1)
+}
+
+pub fn Studio.jump_to_previous_paragraph(mut s: Studio) -> u64 {
+    s.jump_by_lines(-1)
+}
+
+// Starts following the voice, or stops when it already does.
+pub fn Studio.toggle_voice_sync(mut s: Studio) -> bool {
+    let on: bool = !(s.scroll.mode == .VoiceSync && s.script_playing)
+    s.scroll.mode = if on { .VoiceSync } else { .Constant }
+    s.script_playing = on
+    on
+}
+
+// Stream Deck action triggerAutofocus: re-acquire focus at the current
+// distance (auto focus on, lock released).
+pub fn Studio.trigger_autofocus(mut s: Studio) {
+    s.camera.auto_focus = true
+    s.camera.focus_locked = false
+}
+
+// Constant-pacing scroll model: countdown first, then speed lines/min,
+// optionally looping back to the top at the end of the script.
+pub fn scroll_offset_lines(elapsed_s: u64, speed_lines_per_min: u64, countdown_s: u64, total_lines: u64, loop_script: bool) -> u64 {
+    if total_lines == 0 {
+        return 0
+    }
+    if elapsed_s < countdown_s {
+        return 0
+    }
+    let active = elapsed_s - countdown_s
+    let lines = active * speed_lines_per_min / 60
+    if loop_script {
+        lines % total_lines
+    } else if lines >= total_lines {
+        total_lines - 1
+    } else {
+        lines
+    }
+}
+
+test "estimated size scales with resolution and quality" {
+    assert estimated_mb_per_min(.P1080, 60, .Standard) == 120
+    assert estimated_mb_per_min(.P720, 60, .Standard) == 30
+    assert estimated_mb_per_min(.P1080, 30, .Low) == 30
+    assert estimated_mb_per_min(.P2160, 60, .Maximum) == 1920
+}
+
+test "recording filename schemes and prefix validation" {
+    let a = recording_filename("studio", .DateTime, 7, "2026-12-29-122500") catch { _ => ? }
+    assert a == "studio-2026-12-29-122500"
+    let b = recording_filename("take", .Counter, 42, "ignored") catch { _ => ? }
+    assert b == "take-0042"
+    let c = recording_filename("", .Counter, 3, "ignored") catch { _ => ? }
+    assert c == "kitty-studio-0003"
+    let bad = recording_filename("a/b", .Counter, 1, "x") catch { StudioError.InvalidFilenamePrefix => "rejected", _ => ? }
+    assert bad == "rejected"
+}
+
+test "recording guards: already, storage, stop" {
+    let s = Studio.new()
+    let first = s.start_recording(100000, 1, "2026-12-29-120000") catch { _ => ? }
+    assert first == "kitty-studio-2026-12-29-120000" && s.is_recording
+    let again = s.start_recording(100000, 2, "2026-12-29-120100") catch { StudioError.AlreadyRecording => "again", _ => ? }
+    assert again == "again"
+    s.stop_recording() catch { _ => ? }
+    assert !s.is_recording
+    let stopped_seen: bool = false
+    try { s.stop_recording()? } catch { StudioError.NotRecording => { stopped_seen = true }, _ => ? }
+    assert stopped_seen
+    let low = s.start_recording(299, 1, "2026-12-29-120000") catch { StudioError.StorageFull => "low", _ => ? }
+    assert low == "low" && !s.is_recording
+}
+
+test "devices: add, select, rename, duplicate" {
+    let s = Studio.new()
+    let cam = Device { id: "cam1", name: "Facecam 4K", kind: .Camera, model: "Facecam 4K", serial: "SN1", firmware: "1.0", usb_speed: "USB 3.0" }
+    s.add_device(cam) catch { _ => ? }
+    assert s.selected_device == "cam1"
+    let dup_seen: bool = false
+    try { s.add_device(cam)? } catch { StudioError.DuplicateDevice => { dup_seen = true }, _ => ? }
+    assert dup_seen
+    s.rename_device("cam1", "Main Camera") catch { _ => ? }
+    let sel = s.selected() ?? Device { id: "", name: "", kind: .Camera, model: "", serial: "", firmware: "", usb_speed: "" }
+    assert sel.name == "Main Camera"
+    let missing_seen: bool = false
+    try { s.select_device("nope")? } catch { StudioError.NoDevice => { missing_seen = true }, _ => ? }
+    assert missing_seen
+}
+
+test "camera presets, factory reset and HUD badges" {
+    let s = Studio.new()
+    s.camera.zoom = 150
+    s.camera.pan = -10
+    s.add_framing_preset("Close-up")
+    s.camera.zoom = 100
+    s.camera.pan = 0
+    s.apply_framing_preset("Close-up") catch { _ => ? }
+    assert s.camera.zoom == 150 && s.camera.pan == -10
+    s.camera.focus_distance = 30
+    s.add_focus_preset("Near")
+    s.camera.focus_distance = 80
+    s.apply_focus_preset("Near") catch { _ => ? }
+    assert s.camera.focus_distance == 30
+    let badges = hud_badges(s.camera)
+    assert badges.len() == 3
+    s.camera.exposure_locked = true
+    assert hud_badges(s.camera).len() == 2
+    s.factory_reset_camera()
+    assert s.camera.zoom == 100 && s.camera.temperature == 0
+    let missing_seen: bool = false
+    try { s.apply_focus_preset("Far")? } catch { StudioError.NoSuchPreset => { missing_seen = true }, _ => ? }
+    assert missing_seen
+}
+
+priv fn sample_script(id: str, name: str, created: u64, modified: u64) -> PrompterScript {
+    PrompterScript {
+        id: id.clone(),
+        name: name.clone(),
+        blocks: [
+            ScriptBlock.new(.Heading1, "Intro"),
+            ScriptBlock.new(.Paragraph, "Hello brave new world"),
+            ScriptBlock.new(.Heading2, "Middle"),
+            ScriptBlock.new(.Paragraph, "Second paragraph here"),
+        ].to_vec(),
+        favorite: false,
+        created_at: created,
+        modified_at: modified,
+        folder: "Scripts",
+        unsaved: false,
+    }
+}
+
+test "script counts, outline and reading time" {
+    let sc = sample_script("s1", "Demo", 10, 20)
+    assert sc.word_count() == 9
+    assert sc.char_count() == 53
+    assert sc.reading_time_minutes() == 1
+    let outline = sc.outline()
+    assert outline.len() == 2
+    let first = outline.get_cloned(0) ?? (9, "none")
+    assert first == (1, "Intro")
+}
+
+test "script library: favorite, search, delete, sort" {
+    let s = Studio.new()
+    s.add_script(sample_script("b", "Beta", 200, 300))
+    s.add_script(sample_script("a", "Alpha", 100, 400))
+    s.add_script(sample_script("c", "Gamma", 150, 100))
+    s.toggle_favorite("a") catch { _ => ? }
+    let found = s.search_scripts("ALP")
+    assert found.len() == 1 && (found.get_cloned(0) ?? "") == "a"
+    let by_name = sorted_scripts(s.scripts, .Name, .Ascending)
+    assert (by_name.get_cloned(0) ?? sample_script("x", "x", 0, 0)).id == "a"
+    assert (by_name.get_cloned(2) ?? sample_script("x", "x", 0, 0)).id == "c"
+    let by_created_desc = sorted_scripts(s.scripts, .DateCreated, .Descending)
+    assert (by_created_desc.get_cloned(0) ?? sample_script("x", "x", 0, 0)).id == "b"
+    let removed = s.delete_script("a") catch { _ => ? }
+    assert removed.id == "a" && s.scripts.len() == 2
+    let missing_seen: bool = false
+    let gone = s.delete_script("a") catch {
+        StudioError.NoSuchScript => {
+            missing_seen = true
+            sample_script("x", "x", 0, 0)
+        }
+        _ => ?
+    }
+    assert missing_seen && gone.name == "x"
+}
+
+test "shortcut conflicts and duplicates" {
+    let s = Studio.new()
+    s.add_shortcut(ShortcutBinding { device_id: "cam1", action: "startStopRecording", combo: "CMD+SHIFT+R" }) catch { _ => ? }
+    let dup_seen: bool = false
+    try { s.add_shortcut(ShortcutBinding { device_id: "cam1", action: "startStopRecording", combo: "cmd+shift+r" })? } catch { StudioError.DuplicateShortcut => { dup_seen = true }, _ => ? }
+    assert dup_seen
+    let conflict_seen: bool = false
+    try { s.add_shortcut(ShortcutBinding { device_id: "cam1", action: "switchToNextMode", combo: "cmd+shift+r" })? } catch { StudioError.ShortcutConflict(_) => { conflict_seen = true }, _ => ? }
+    assert conflict_seen
+    let hit = s.shortcut_for("Cmd+Shift+R") ?? ShortcutBinding { device_id: "", action: "", combo: "" }
+    assert hit.action == "startStopRecording"
+}
+
+test "scroll pacing with countdown and loop" {
+    assert scroll_offset_lines(2, 60, 3, 100, false) == 0
+    assert scroll_offset_lines(13, 60, 3, 100, false) == 10
+    assert scroll_offset_lines(1000, 60, 0, 100, false) == 99
+    assert scroll_offset_lines(125, 60, 0, 100, true) == 25
+    assert scroll_offset_lines(10, 60, 0, 0, true) == 0
+}
+
+test "jump by lines saturates on extreme deltas" {
+    let s = Studio.new()
+    s.add_script(sample_script("s1", "Demo", 1, 2))
+    assert s.jump_by_lines(1) == 1
+    assert s.jump_by_lines(std.i64.MAX) == 3
+    assert s.jump_by_lines(std.i64.MIN) == 0
+}

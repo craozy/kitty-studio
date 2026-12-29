@@ -1,0 +1,89 @@
+namespace kitty_studio.store
+
+// JSON persistence for settings and the prompter script library, mirroring
+// the original's SettingsRecordingView / script library storage. The real
+// app stores under the user library / app group container; here the caller
+// supplies the path so tests can use std.sys.MemFs.
+
+pub fn save_settings(s: kitty_studio.model.Settings, path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, std.json.encode(s))?
+}
+
+pub fn load_settings(path: str) -> kitty_studio.model.Settings needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<kitty_studio.model.Settings>(text)?
+}
+
+pub fn load_settings_or_default(path: str) -> kitty_studio.model.Settings needs { std.sys.Fs } {
+    kitty_studio.store.load_settings(path) catch {
+        std.json.Bad { .. } => kitty_studio.model.Settings.new(),
+        std.Malformed { .. } => kitty_studio.model.Settings.new(),
+        std.sys.IoError { .. } => kitty_studio.model.Settings.new()
+    }
+}
+
+// Updates what the window can change in the settings file in use, keeping the rest.
+pub fn save_preferences(s: kitty_studio.model.Studio, library_dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = "kitty-studio-settings.json"
+    if !std.sys.Fs.exists(path)? {
+        path = std.path.join(library_dir, "settings.json")
+        std.sys.Fs.make_dir_all(library_dir)?
+    }
+    let settings = load_settings_or_default(path)
+    settings.recording = s.recording.clone()
+    settings.voice_source = s.voice.source.clone()
+    settings.background = s.background.clone()
+    save_settings(settings, path)?
+}
+
+pub fn save_scripts(scripts: Vec<kitty_studio.model.PrompterScript>, path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, std.json.encode(scripts))?
+}
+
+pub fn load_scripts(path: str) -> Vec<kitty_studio.model.PrompterScript> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<Vec<kitty_studio.model.PrompterScript>>(text)?
+}
+
+test "settings json roundtrip on MemFs" {
+    provide { std.sys.MemFs } {
+        let s = kitty_studio.model.Settings {
+            theme: .Dark,
+            start_at_login: true,
+            auto_update: false,
+            update_channel: .Beta,
+            recording: kitty_studio.model.RecordingSettings { codec: .HEVC, quality: .High, max_resolution: .P2160, max_fps: 120, ..kitty_studio.model.RecordingSettings.new() },
+        }
+        kitty_studio.store.save_settings(s, "settings.json")?
+        let back = kitty_studio.store.load_settings("settings.json")?
+        assert back.theme == .Dark && back.start_at_login && !back.auto_update
+        assert back.update_channel == .Beta
+        assert back.recording.codec == .HEVC && back.recording.quality == .High
+        assert back.recording.max_resolution == .P2160 && back.recording.max_fps == 120
+    }
+}
+
+test "missing or malformed settings fall back to defaults" {
+    provide { std.sys.MemFs } {
+        let missing = kitty_studio.store.load_settings_or_default("absent.json")
+        assert missing.theme == .System && missing.recording.codec == .H264
+        std.sys.write_text("broken.json", "{not json")?
+        let broken = kitty_studio.store.load_settings_or_default("broken.json")
+        assert broken.recording.filename_prefix == "kitty-studio"
+    }
+}
+
+test "script library json roundtrip" {
+    provide { std.sys.MemFs } {
+        let scripts: Vec<kitty_studio.model.PrompterScript> = [
+            kitty_studio.model.PrompterScript { id: "s1", name: "Demo", blocks: [kitty_studio.model.ScriptBlock { kind: .Heading1, text: "Intro" }].to_vec(), favorite: true, created_at: 10, modified_at: 20, folder: "Scripts", unsaved: false },
+        ].to_vec()
+        kitty_studio.store.save_scripts(scripts, "scripts.json")?
+        let back = kitty_studio.store.load_scripts("scripts.json")?
+        assert back.len() == 1
+        let first = back.get_cloned(0) ?? kitty_studio.model.PrompterScript { id: "", name: "", blocks: Vec.new(), favorite: false, created_at: 0, modified_at: 0, folder: "", unsaved: false }
+        assert first.name == "Demo" && first.favorite
+        let block = first.blocks.get_cloned(0) ?? kitty_studio.model.ScriptBlock { kind: .Paragraph, text: "" }
+        assert block.kind == .Heading1 && block.text == "Intro"
+    }
+}

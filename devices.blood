@@ -1,0 +1,122 @@
+namespace kitty_studio.devices
+
+// Connected Elgato devices, from V4L2 capture nodes and their sysfs entries.
+
+fn attribute(node_name: str, name: str) -> str needs { std.sys.Fs } {
+    // `device` links to the USB interface; its parent is the USB device.
+    kitty_studio.usb.read_opt("/sys/class/video4linux/${node_name}/device/../${name}") ?? ""
+}
+
+pub fn speed_label(mbps: str) -> str {
+    match mbps {
+        "480" => "USB 2.0",
+        "5000" => "USB 5 Gbps",
+        "10000" => "USB 10 Gbps",
+        "20000" => "USB 20 Gbps",
+        _ => "USB",
+    }
+}
+
+pub fn kind_of(product: str) -> kitty_studio.model.DeviceKind {
+    for marker in ["Cam Link", "Game Capture", "HD60", "4K X", "4K S", "4K Pro"] {
+        if product.contains(marker) {
+            return .CaptureCard
+        }
+    }
+    .Camera
+}
+
+pub fn detect() -> Vec<kitty_studio.model.Device> needs { std.sys.Fs, std.os.Libc } {
+    let out: Vec<kitty_studio.model.Device> = Vec.new()
+    for path in kitty_studio.usb.list_video_devices("/dev") {
+        let node_name: str = path[5..].clone()
+        if attribute(node_name, "idVendor") != "0fd9" {
+            continue
+        }
+        let card = kitty_studio.uvc.capture_card(path)
+        if card.is_empty() {
+            continue
+        }
+        let serial = attribute(node_name, "serial")
+        let id: str = if serial.is_empty() { node_name.clone() } else { serial.clone() }
+        out.push(kitty_studio.model.Device {
+            id,
+            name: card.clone(),
+            kind: kind_of(card),
+            model: card,
+            serial,
+            firmware: attribute(node_name, "bcdDevice"),
+            usb_speed: speed_label(attribute(node_name, "speed")),
+            node: path.clone(),
+        })
+    }
+    out
+}
+
+// Replaces stored or demo devices with the connected ones, keeping names the
+// user gave them. The virtual prompter is software, so it always stays.
+pub fn adopt(mut s: kitty_studio.model.Studio, found: Vec<kitty_studio.model.Device>) {
+    if found.is_empty() {
+        return ()
+    }
+    let next: Vec<kitty_studio.model.Device> = Vec.new()
+    for d in found {
+        let device = d.clone()
+        for known in s.devices {
+            if known.id == d.id {
+                device.name = known.name.clone()
+            }
+        }
+        next.push(device)
+    }
+    for known in s.devices {
+        if known.kind == .VirtualPrompter {
+            next.push(known.clone())
+        }
+    }
+    let selected: str = next[0].id.clone()
+    for d in next {
+        if d.id == s.selected_device {
+            selected = d.id.clone()
+        }
+    }
+    s.devices = next
+    s.selected_device = selected
+    // Demo presets make no sense on real hardware.
+    s.framing_presets = Vec.new()
+    s.focus_presets = Vec.new()
+}
+
+// Connected device to record from: the selected one, else the first.
+pub fn source(s: kitty_studio.model.Studio) -> Option<kitty_studio.model.Device> {
+    let first: Option<kitty_studio.model.Device> = .None
+    for d in s.devices {
+        if d.node.is_empty() {
+            continue
+        }
+        if d.id == s.selected_device {
+            return .Some(d.clone())
+        }
+        if first.is_none() {
+            first = .Some(d.clone())
+        }
+    }
+    first
+}
+
+test "connected devices replace demo ones and keep user names" {
+    let s = kitty_studio.ui.demo_studio()?
+    let cam = kitty_studio.model.Device { id: "SN9", name: "Facecam 4K", kind: .Camera, model: "Facecam 4K", serial: "SN9", firmware: "0249", usb_speed: "USB 5 Gbps", node: "/dev/video0" }
+    adopt(mut s, [cam.clone()].to_vec())
+    assert s.devices.len() == 2 && s.selected_device == "SN9" && s.framing_presets.is_empty()
+    s.rename_device("SN9", "Desk")?
+    adopt(mut s, [cam].to_vec())
+    assert s.devices[0].name == "Desk"
+    let picked = source(s) ?? fail std.NotFound {}
+    assert picked.node == "/dev/video0"
+}
+
+test "device kinds from product names" {
+    assert kind_of("Elgato Facecam 4K") == .Camera
+    assert kind_of("Cam Link 4K") == .CaptureCard && kind_of("Elgato 4K X") == .CaptureCard
+}
