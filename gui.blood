@@ -41,6 +41,7 @@ struct View {
     quality: str,
     codec: str,
     fps: u64,
+    language: str,
     effects: bool,
     effect: str,
     blur: i64,
@@ -100,6 +101,7 @@ pub fn state(mut s: kitty_studio.model.Studio) -> str {
         quality: std.text.ascii_lower_str(kitty_studio.model.quality_label(s.recording.quality)),
         codec: if s.recording.codec == .HEVC { "hevc" } else { "h264" },
         fps: s.recording.max_fps,
+        language: s.language.clone(),
         effects: s.feed.hub,
         effect: match s.background.effect {
             .None => "none",

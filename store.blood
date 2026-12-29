@@ -33,6 +33,7 @@ pub fn save_preferences(s: kitty_studio.model.Studio, library_dir: str) -> () ne
     settings.recording = s.recording.clone()
     settings.voice_source = s.voice.source.clone()
     settings.background = s.background.clone()
+    settings.language = s.language.clone()
     save_settings(settings, path)?
 }
 

@@ -6,7 +6,7 @@
 
 <p align="center"><a href="README.md">English</a> · <b>Español</b></p>
 
-![Ventana principal](docs/screenshots/main.png)
+![Ventana principal](docs/screenshots/es/main.png)
 
 Las capturas muestran la interfaz real con un dibujo en lugar de la cámara.
 
@@ -24,9 +24,9 @@ El vídeo, el sonido y la voz se procesan en tu equipo.
 
 | Fondo desenfocado, grabando con Voice Sync | Imagen de fondo |
 |---|---|
-| ![Fondo desenfocado](docs/screenshots/blur.png) | ![Fondo reemplazado](docs/screenshots/background.png) |
+| ![Fondo desenfocado](docs/screenshots/es/blur.png) | ![Fondo reemplazado](docs/screenshots/es/background.png) |
 
-![Editor de guiones](docs/screenshots/editor.png)
+![Editor de guiones](docs/screenshots/es/editor.png)
 
 En esas dos imágenes con fondo el efecto está compuesto a mano, porque el modelo busca personas y no reconoce a un gato de caricatura.
 
@@ -70,6 +70,8 @@ desktop/install.sh            # lo añade al launcher
 | `H` o doble clic | Ocultar los paneles |
 | `↑` `↓` | Párrafo anterior o siguiente |
 | `F11` | Pantalla completa |
+
+La ventana usa el idioma del sistema, español o inglés. El botón junto al nombre lo cambia y recuerda la elección.
 
 Las grabaciones van a `Recordings/` y los guiones a `kitty-studio-library/`, dentro de la carpeta desde la que se ejecuta. Las grabaciones no tienen sonido hasta que eliges un micrófono.
 

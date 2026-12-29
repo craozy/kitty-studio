@@ -7,7 +7,7 @@ T.AbstractButton {
     implicitWidth: 56
     implicitHeight: 56
     opacity: enabled ? 1 : 0.4
-    Accessible.name: recording ? "Detener" : "Grabar"
+    Accessible.name: recording ? I18n.t("Stop") : I18n.t("Record")
     background: Rectangle {
         radius: 28
         color: "transparent"

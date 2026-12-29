@@ -254,6 +254,14 @@ fn dispatch(mut s: kitty_studio.model.Studio, method: str, params: std.json.Valu
             }
             "{\"ok\":true}"
         }
+        "settings.setLanguage" => {
+            let language = param_str(params, "language")
+            if language != "es" && language != "en" && language != "system" {
+                return error_json(.InvalidValue)
+            }
+            s.language = if language == "system" { "" } else { language }
+            "{\"ok\":true}"
+        }
         "background.set" => {
             // Any of effect, strength and image (a picture file).
             let next = s.background.clone()
@@ -745,4 +753,12 @@ test "background choices" {
     assert s.background.original == "/p/a.png" && s.background.strength == 100
     assert handle_rpc_params(mut s, "background.set", "{\"image\":\"a.png\"}").contains("invalid_value")
     assert handle_rpc_params(mut s, "background.set", "{\"effect\":\"x\"}").contains("invalid_value")
+}
+
+test "window language" {
+    let s = kitty_studio.model.Studio.new()
+    assert handle_rpc_params(mut s, "settings.setLanguage", "{\"language\":\"es\"}") == "{\"ok\":true}" && s.language == "es"
+    handle_rpc_params(mut s, "settings.setLanguage", "{\"language\":\"system\"}")
+    assert s.language == ""
+    assert handle_rpc_params(mut s, "settings.setLanguage", "{\"language\":\"xx\"}").contains("invalid_value")
 }

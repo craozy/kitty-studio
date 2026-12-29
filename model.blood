@@ -209,6 +209,8 @@ pub struct Settings {
     pub voice_language: str = "",
     pub voice_source: str = "",
     pub background: Background = Background {},
+    // Window language, "es" or "en"; "" follows the system.
+    pub language: str = "",
 }
 
 pub fn Settings.new() -> Settings {
@@ -384,6 +386,7 @@ pub struct Studio {
     pub preview_pid: u64,
     pub feed: Feed,
     pub background: Background,
+    pub language: str,
     pub camera_ranges: Vec<ControlRange>,
     // A script changed and the library on disk is behind.
     pub library_changed: bool,
@@ -428,6 +431,7 @@ pub fn Studio.new() -> Studio {
         preview_pid: 0,
         feed: Feed {},
         background: Background {},
+        language: "",
         camera_ranges: Vec.new(),
         library_changed: false,
         microphones: Vec.new(),

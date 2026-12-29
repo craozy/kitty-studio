@@ -35,7 +35,7 @@ Rectangle {
         C.TextField {
             id: title
             width: parent.width
-            placeholderText: "Título del guion"
+            placeholderText: I18n.t("Script title")
             placeholderTextColor: "#a4aec6"
             color: "#ffffff"
             font { family: "Inter"; pixelSize: 20; weight: Font.DemiBold }
@@ -49,7 +49,7 @@ Rectangle {
                 id: body
                 wrapMode: TextEdit.Wrap
                 textFormat: TextEdit.PlainText
-                placeholderText: "Un párrafo por línea. Usa # para los títulos."
+                placeholderText: I18n.t("One paragraph per line. Use # for headings.")
                 placeholderTextColor: "#a4aec6"
                 color: "#ffffff"
                 selectionColor: "#2a5fd6"
@@ -63,8 +63,8 @@ Rectangle {
         }
         Row {
             spacing: 10
-            Pill { text: "Guardar"; checked: true; enabled: title.text.trim() !== ""; onClicked: root.save() }
-            Pill { text: root.dirty ? "Descartar cambios" : "Cerrar"; onClicked: root.close() }
+            Pill { text: I18n.t("Save"); checked: true; enabled: title.text.trim() !== ""; onClicked: root.save() }
+            Pill { text: root.dirty ? I18n.t("Discard changes") : I18n.t("Close"); onClicked: root.close() }
         }
     }
 }

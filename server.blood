@@ -463,7 +463,7 @@ pub fn serve(mut s: kitty_studio.model.Studio, port: u64, dir: str, gui: str) ->
             s.library_changed = false
             kitty_studio.library.save_library(s, dir) catch { std.sys.IoError { .. } => log_line("could not save the script library") }
         }
-        if s.recording != before.recording || s.voice.source != before.voice.source || s.background != before.background {
+        if s.recording != before.recording || s.voice.source != before.voice.source || s.background != before.background || s.language != before.language {
             kitty_studio.store.save_preferences(s, dir) catch { std.sys.IoError { .. } => log_line("could not save the settings") }
         }
         let kept: Vec<Conn> = Vec.new()

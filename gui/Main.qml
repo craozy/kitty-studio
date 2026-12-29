@@ -36,7 +36,7 @@ Window {
         x.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: method, params: params || {} }))
     }
     function explain(m) {
-        const known = { storage_full: "Queda poco espacio en disco", invalid_value: "Valor no válido", already_recording: "Ya se está grabando", not_recording: "No hay ninguna grabación en curso" }
+        const known = { storage_full: I18n.t("Disk space is running low"), invalid_value: I18n.t("Invalid value"), already_recording: I18n.t("Already recording"), not_recording: I18n.t("There is no recording in progress") }
         return known[m] || m
     }
     function range(name) {
@@ -44,9 +44,9 @@ Window {
         return null
     }
     function microphoneChoices(list, chosen) {
-        const all = [{ id: "", name: "Sin sonido" }, { id: "default", name: "Predeterminado del sistema" }].concat(list)
+        const all = [{ id: "", name: I18n.t("No sound") }, { id: "default", name: I18n.t("System default") }].concat(list)
         // Keeps showing a saved microphone that is not plugged in now.
-        if (!all.some((m) => m.id === chosen)) all.push({ id: chosen, name: chosen + " (desconectado)" })
+        if (!all.some((m) => m.id === chosen)) all.push({ id: chosen, name: chosen + I18n.t(" (disconnected)") })
         return all
     }
     function two(n) { return String(n).padStart(2, "0") }
@@ -78,8 +78,9 @@ Window {
                 const last = win.s.lastItem
                 const lastError = win.s.recordError
                 win.s = r
-                if (win.ready && r.lastItem !== last && r.lastItem !== "") toast.show("Guardado: " + r.lastItem)
-                if (r.recordError && r.recordError !== lastError) toast.show("La grabación se detuvo: " + r.recordError)
+                I18n.chosen = r.language
+                if (win.ready && r.lastItem !== last && r.lastItem !== "") toast.show(I18n.t("Saved: ") + r.lastItem)
+                if (r.recordError && r.recordError !== lastError) toast.show(I18n.t("The recording stopped: ") + r.recordError)
                 win.ready = true
             })
         }
@@ -103,7 +104,7 @@ Window {
         anchors.centerIn: parent
         visible: win.frozen
         spacing: 6
-        Label { anchors.horizontalCenter: parent.horizontalCenter; font.pixelSize: 22; font.weight: Font.DemiBold; text: win.s.feedError !== "" ? "No se puede ver la cámara" : "Abriendo la cámara" }
+        Label { anchors.horizontalCenter: parent.horizontalCenter; font.pixelSize: 22; font.weight: Font.DemiBold; text: win.s.feedError !== "" ? I18n.t("The camera cannot be shown") : I18n.t("Opening the camera") }
         Label { anchors.horizontalCenter: parent.horizontalCenter; dim: true; text: win.s.feedError; visible: text !== "" }
     }
     Rectangle {
@@ -146,12 +147,26 @@ Window {
             padding: 14
             maxHeight: parent.height - voice.height - 14
             spacing: 4
-            Label { text: "kitty-studio"; font.pixelSize: 18; font.weight: Font.DemiBold; leftPadding: 8; bottomPadding: 6 }
+            Item {
+                width: parent.width
+                height: 34
+                Label { anchors.verticalCenter: parent.verticalCenter; text: "kitty-studio"; font.pixelSize: 18; font.weight: Font.DemiBold; leftPadding: 8 }
+                Pill {
+                    // Names the language it changes to, in that language.
+                    readonly property string other: I18n.spanish ? "en" : "es"
+                    anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                    implicitHeight: 28
+                    implicitWidth: 44
+                    text: other.toUpperCase()
+                    Accessible.name: other === "en" ? "English" : "Español"
+                    onClicked: win.call("settings.setLanguage", { language: other })
+                }
+            }
             Repeater {
                 model: win.s.devices
                 Choice { text: modelData.name; note: modelData.note; current: modelData.id === win.s.device; onClicked: win.call("gui.selectDevice", { id: modelData.id }) }
             }
-            Label { text: "Guiones"; dim: true; leftPadding: 8; topPadding: 10 }
+            Label { text: I18n.t("Scripts"); dim: true; leftPadding: 8; topPadding: 10 }
             ListView {
                 width: parent.width
                 height: contentHeight
@@ -162,8 +177,8 @@ Window {
             Row {
                 topPadding: 6
                 spacing: 8
-                Pill { text: "Nuevo"; onClicked: win.edit("") }
-                Pill { text: "Editar"; enabled: win.s.script !== "" && win.s.script !== undefined; onClicked: win.edit(win.s.script) }
+                Pill { text: I18n.t("New"); onClicked: win.edit("") }
+                Pill { text: I18n.t("Edit"); enabled: win.s.script !== "" && win.s.script !== undefined; onClicked: win.edit(win.s.script) }
             }
         }
 
@@ -173,14 +188,14 @@ Window {
             maxHeight: parent.height - pill.height - 14
             visible: win.ready && win.s.connected
             spacing: 9
-            Label { text: "Imagen"; font.pixelSize: 18; font.weight: Font.DemiBold }
+            Label { text: I18n.t("Picture settings"); font.pixelSize: 18; font.weight: Font.DemiBold }
             Repeater {
                 model: [
-                    { key: "zoom", control: "zoom_absolute", label: "Zoom", suffix: " %" },
-                    { key: "brightness", control: "brightness", label: "Brillo", suffix: "" },
-                    { key: "contrast", control: "contrast", label: "Contraste", suffix: "" },
-                    { key: "saturation", control: "saturation", label: "Saturación", suffix: "" },
-                    { key: "sharpness", control: "sharpness", label: "Nitidez", suffix: "" }
+                    { key: "zoom", control: "zoom_absolute", label: I18n.t("Zoom"), suffix: " %" },
+                    { key: "brightness", control: "brightness", label: I18n.t("Brightness"), suffix: "" },
+                    { key: "contrast", control: "contrast", label: I18n.t("Contrast"), suffix: "" },
+                    { key: "saturation", control: "saturation", label: I18n.t("Saturation"), suffix: "" },
+                    { key: "sharpness", control: "sharpness", label: I18n.t("Sharpness"), suffix: "" }
                 ]
                 Adjust {
                     readonly property var limits: win.range(modelData.control)
@@ -193,14 +208,14 @@ Window {
                     onAsked: (v) => modelData.key === "zoom" ? win.call("camera.setFraming", { zoom: v }) : win.call("camera.setPicture", { name: modelData.key, value: v })
                 }
             }
-            Toggle { text: "Bloquear exposición"; on: win.s.picture.exposureLocked === true; onAsked: (v) => win.call("camera.setLock", { name: "exposure", locked: v }) }
-            Toggle { text: "Bloquear balance de blancos"; on: win.s.picture.whiteBalanceLocked === true; onAsked: (v) => win.call("camera.setLock", { name: "whiteBalance", locked: v }) }
-            Label { text: "Fondo"; dim: true; visible: win.s.effects === true }
+            Toggle { text: I18n.t("Lock exposure"); on: win.s.picture.exposureLocked === true; onAsked: (v) => win.call("camera.setLock", { name: "exposure", locked: v }) }
+            Toggle { text: I18n.t("Lock white balance"); on: win.s.picture.whiteBalanceLocked === true; onAsked: (v) => win.call("camera.setLock", { name: "whiteBalance", locked: v }) }
+            Label { text: I18n.t("Background"); dim: true; visible: win.s.effects === true }
             Row {
                 spacing: 6
                 visible: win.s.effects === true
                 Repeater {
-                    model: [{ id: "none", name: "Normal" }, { id: "blur", name: "Desenfocar" }, { id: "image", name: "Imagen" }]
+                    model: [{ id: "none", name: I18n.t("Normal") }, { id: "blur", name: I18n.t("Blur") }, { id: "image", name: I18n.t("Picture") }]
                     Pill {
                         width: 87
                         text: modelData.name
@@ -209,9 +224,9 @@ Window {
                     }
                 }
             }
-            Adjust { visible: win.s.effects === true && win.s.effect === "blur"; text: "Intensidad"; suffix: " %"; value: win.s.blur || 0; onAsked: (v) => win.call("background.set", { strength: v }) }
-            Pill { visible: win.s.effects === true && win.s.effect === "image"; text: "Cambiar imagen"; onClicked: picture.open() }
-            Label { text: "Encuadres"; dim: true }
+            Adjust { visible: win.s.effects === true && win.s.effect === "blur"; text: I18n.t("Strength"); suffix: " %"; value: win.s.blur || 0; onAsked: (v) => win.call("background.set", { strength: v }) }
+            Pill { visible: win.s.effects === true && win.s.effect === "image"; text: I18n.t("Change picture"); onClicked: picture.open() }
+            Label { text: I18n.t("Framings"); dim: true }
             Flow {
                 width: parent.width
                 spacing: 8
@@ -223,9 +238,9 @@ Window {
                         onClicked: win.call("camera.applyFramingPreset", { name: modelData.name })
                     }
                 }
-                Pill { text: "Guardar encuadre"; onClicked: win.call("camera.saveFramingPreset", { name: "Encuadre " + (win.s.presets.length + 1) }) }
+                Pill { text: I18n.t("Save framing"); onClicked: win.call("camera.saveFramingPreset", { name: I18n.t("Framing ") + (win.s.presets.length + 1) }) }
             }
-            Label { text: win.s.recording ? "Resolución (al terminar de grabar)" : "Resolución"; dim: true }
+            Label { text: win.s.recording ? I18n.t("Resolution (after recording)") : I18n.t("Resolution"); dim: true }
             Row {
                 spacing: 6
                 Repeater {
@@ -233,7 +248,7 @@ Window {
                     Pill { text: modelData === "2160p" ? "4K" : modelData; width: 64; enabled: !win.s.recording; checked: win.s.resolution === modelData; onClicked: win.call("settings.setMaxResolution", { resolution: modelData }) }
                 }
             }
-            Label { text: win.s.recording ? "Micrófono (al terminar de grabar)" : "Micrófono"; dim: true }
+            Label { text: win.s.recording ? I18n.t("Microphone (after recording)") : I18n.t("Microphone"); dim: true }
             Picker {
                 enabled: !win.s.recording
                 current: win.s.microphone
@@ -249,7 +264,7 @@ Window {
             spacing: 6
             Toggle {
                 text: "Voice Sync"
-                note: win.s.voiceError ? win.s.voiceError : win.s.voiceStatus === "loading" ? "Cargando el modelo de voz" : win.s.voice ? (win.s.heard || "Escuchando") : "Sigue tu lectura con el micrófono"
+                note: win.s.voiceError ? win.s.voiceError : win.s.voiceStatus === "loading" ? I18n.t("Loading the speech model") : win.s.voice ? (win.s.heard || I18n.t("Listening")) : I18n.t("Follows your reading with the microphone")
                 implicitHeight: 44
                 on: win.s.voice === true
                 onAsked: win.toggleVoice()
@@ -293,9 +308,9 @@ Window {
                     anchors.verticalCenter: parent.verticalCenter
                     width: 118
                     Label { text: win.clock(win.s.recording ? win.s.seconds : 0); font.pixelSize: 24; font.weight: Font.DemiBold; font.features: { "tnum": 1 } }
-                    Label { dim: true; text: win.s.recording ? "Grabando, " + win.size(win.s.bytes) : win.size((win.s.freeMb || 0) * 1048576) + " libres" }
+                    Label { dim: true; text: win.s.recording ? I18n.t("Recording, ") + win.size(win.s.bytes) : win.size((win.s.freeMb || 0) * 1048576) + I18n.t(" free") }
                 }
-                Pill { anchors.verticalCenter: parent.verticalCenter; implicitHeight: 44; text: "Foto"; enabled: win.ready && win.s.connected; onClicked: win.photo() }
+                Pill { anchors.verticalCenter: parent.verticalCenter; implicitHeight: 44; text: I18n.t("Photo"); enabled: win.ready && win.s.connected; onClicked: win.photo() }
             }
         }
     }
@@ -328,14 +343,14 @@ Window {
 
     FileDialog {
         id: picture
-        title: "Imagen de fondo"
-        nameFilters: ["Imágenes (*.jpg *.jpeg *.png *.webp *.bmp *.avif)"]
+        title: I18n.t("Background picture")
+        nameFilters: [I18n.t("Pictures") + " (*.jpg *.jpeg *.png *.webp *.bmp *.avif)"]
         onAccepted: win.call("background.set", { effect: "image", image: decodeURIComponent(selectedFile.toString().replace(/^file:\/\//, "")) })
     }
 
     ScriptEditor {
         id: editor
         anchors.fill: parent
-        onSaved: (id, name, text) => win.call("scripts.save", { id: id, name: name, text: text }, (r) => { if (r) { editor.close(); keys.forceActiveFocus(); toast.show("Guion guardado") } })
+        onSaved: (id, name, text) => win.call("scripts.save", { id: id, name: name, text: text }, (r) => { if (r) { editor.close(); keys.forceActiveFocus(); toast.show(I18n.t("Script saved")) } })
     }
 }

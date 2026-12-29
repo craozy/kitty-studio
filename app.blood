@@ -70,6 +70,7 @@ pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Random, std.s
     s.voice.language = settings.voice_language.clone()
     s.voice.source = settings.voice_source.clone()
     s.background = settings.background.clone()
+    s.language = settings.language.clone()
     s.now_stamp = kitty_studio.server.local_stamp()
     let out: str = ""
     let code: u8 = 0

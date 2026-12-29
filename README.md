@@ -6,9 +6,9 @@
 
 <p align="center"><b>English</b> · <a href="README.es.md">Español</a></p>
 
-![Main window](docs/screenshots/main.png)
+![Main window](docs/screenshots/en/main.png)
 
-The screenshots show the real interface with a drawing in place of the camera. The interface is in Spanish for now.
+The screenshots show the real interface with a drawing in place of the camera.
 
 ## Features
 
@@ -24,9 +24,9 @@ Video, sound and speech are processed on your computer.
 
 | Background blur, recording with Voice Sync | Background image |
 |---|---|
-| ![Blurred background](docs/screenshots/blur.png) | ![Replaced background](docs/screenshots/background.png) |
+| ![Blurred background](docs/screenshots/en/blur.png) | ![Replaced background](docs/screenshots/en/background.png) |
 
-![Script editor](docs/screenshots/editor.png)
+![Script editor](docs/screenshots/en/editor.png)
 
 In these two background pictures the effect was composed by hand, because the model looks for people and does not recognise a cartoon cat.
 
@@ -70,6 +70,8 @@ desktop/install.sh            # adds it to the application launcher
 | `H` or double click | Hide the panels |
 | `↑` `↓` | Previous or next paragraph |
 | `F11` | Full screen |
+
+The window follows the system language, English or Spanish. The button next to the name switches it and remembers the choice.
 
 Recordings go to `Recordings/` and scripts to `kitty-studio-library/`, inside the folder the program runs from. Recordings have no sound until you choose a microphone.
 
